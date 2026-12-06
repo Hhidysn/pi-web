@@ -31,6 +31,12 @@ POSIX paths. They pass on Linux.
 
 **Never run `next build` during dev**: it pollutes `.next/` and breaks `npm run dev`.
 
+**After a merge that removes a route, delete `.next/dev` before building.** `next dev`
+writes `.next/dev/types/validator.ts`, tsconfig includes `.next/dev/types/**/*.ts`, and a
+validator left from before the route was deleted fails the build's type check with
+`TS2307: Cannot find module '.../route.js'` while the source is clean. `next build` never
+writes that folder, and a running `next start` does not read it, so removing it is safe.
+
 **A code change is not delivered until it is built, and building is the agent's job.**
 The Windows launcher serves the production build (`next start`), so the running app keeps
 reporting the version baked into `.next` — a stale `BUILD_ID` shows the previous release's

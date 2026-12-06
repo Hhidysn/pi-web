@@ -195,6 +195,10 @@ if exist "%FORK%\.next\dev\lock" (
   call :err "        Stop it first (stop-pi-web.cmd) - building during dev breaks both."
   goto fail
 )
+rem A dev server writes .next\dev\types\validator.ts, tsconfig includes it, and a
+rem validator left from before a route was deleted fails the build type check (TS2307).
+rem No dev server can be running here (the lock check above passed), so it is stale.
+if exist "%FORK%\.next\dev" rmdir /s /q "%FORK%\.next\dev" 2>nul
 call :log "[i] Building the fork (a few minutes; V8 old-space limit %HEAP% MB) ..."
 pushd "%FORK%" || goto failpushd
 set "NODE_OPTIONS=--max-old-space-size=%HEAP%"
