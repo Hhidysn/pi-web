@@ -26,6 +26,7 @@ set "QUIET=0"
 set "TARGET=fork"
 set "MODE="
 set "REBUILD=0"
+set "NOBUILD=0"
 set "DRY=0"
 set "RC=0"
 set "LOG="
@@ -53,6 +54,7 @@ if /i "%~1"=="fork"     (set "TARGET=fork" & set "MATCHED=1")
 if /i "%~1"=="dev"      (set "MODE=dev" & set "MATCHED=1")
 if /i "%~1"=="prod"     (set "MODE=prod" & set "MATCHED=1")
 if /i "%~1"=="rebuild"  (set "REBUILD=1" & set "MATCHED=1")
+if /i "%~1"=="nobuild"  (set "NOBUILD=1" & set "MATCHED=1")
 if /i "%~1"=="dry"      (set "DRY=1" & set "MATCHED=1")
 if defined MATCHED goto nextarg
 rem --- anything else must be a port number ---
@@ -162,7 +164,16 @@ if not exist "%FORK%\package.json" (
   call :err "        Set PI_WEB_FORK or edit the FORK line in this file."
   goto fail
 )
-if "%REBUILD%"=="0" goto fork_prod_check
+rem A production build serves the version baked into it, so a stale one shows the
+rem previous release's numbers while the checkout is already newer. Build whenever
+rem the checkout outruns .next\BUILD_ID; nobuild skips that, rebuild forces it.
+if "%REBUILD%"=="1" goto fork_prod_build
+if not exist "%FORK%\.next\BUILD_ID" goto fork_prod_build
+if "%NOBUILD%"=="1" goto fork_prod_check
+call :stale_build_check
+if not errorlevel 1 goto fork_prod_check
+call :log "[i] Source files are newer than .next\BUILD_ID - rebuilding first."
+:fork_prod_build
 if exist "%FORK%\.next\dev\lock" (
   call :err "[ERROR] A dev server is running in this checkout (next dev lock)."
   call :err "        Stop it first (stop-pi-web.cmd) - building during dev breaks both."
@@ -248,6 +259,7 @@ echo     official  start the npm package @agegr/pi-web
 echo     dev       fork with hot reload, no build needed (default)
 echo     prod      fork from its last production build
 echo     rebuild   run the fork's production build first (implies prod)
+echo     nobuild   start the existing production build even when source is newer
 echo     dry       print the resolved settings and exit
 echo.
 echo   Stop whatever is running with:  stop-pi-web.cmd [port]
@@ -266,6 +278,14 @@ exit /b 0
 :err
 echo %~1
 echo [%DATE% %TIME%] %~1 >> "%LAUNCH_LOG%" 2>nul
+exit /b 0
+
+:stale_build_check
+rem Exit 1 when a source file is newer than the production build, 0 when it is current.
+rem Test files are left out: they change no bundle. node_modules, .next, .git, docs and
+rem scripts are not scanned at all.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$fork = '%FORK%'; $built = (Get-Item -LiteralPath (Join-Path $fork '.next\BUILD_ID')).LastWriteTime; $roots = @('app','components','hooks','lib','public','proxy.ts','next.config.ts','package.json','package-lock.json','tsconfig.json') | ForEach-Object { Join-Path $fork $_ } | Where-Object { Test-Path -LiteralPath $_ }; $newer = Get-ChildItem -LiteralPath $roots -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $built -and $_.Name -notlike '*.test.mjs' } | Select-Object -First 1; if ($newer) { exit 1 } else { exit 0 }" >nul 2>&1
+if errorlevel 1 exit /b 1
 exit /b 0
 
 :describe

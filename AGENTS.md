@@ -41,7 +41,9 @@ typecheck, lint and its tests, build it and say so in the report:
 NODE_OPTIONS=--max-old-space-size=14336 npm run build
 ```
 
-The user restarts the launcher; they never build. Two limits: not while a dev server holds
+The user restarts the launcher; they never build. The launcher itself rebuilds when the
+checkout is newer than `.next/BUILD_ID` (`nobuild` skips that), so a missed build costs a
+slow start rather than a wrong version — build anyway, so the restart is instant. Two limits: not while a dev server holds
 `.next/dev/lock` (the launcher refuses then too — stop it first), and a build writes into
 `.next`, so a `next start` running beside it serves a broken app until that restart.
 

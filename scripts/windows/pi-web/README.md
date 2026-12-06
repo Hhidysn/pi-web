@@ -37,7 +37,7 @@ folder, because cmd is happiest with CRLF batch files.
 ## `start-pi-web.cmd`
 
 ```
-start-pi-web.cmd [port] [quiet] [fork|official] [dev|prod] [rebuild] [dry] [help]
+start-pi-web.cmd [port] [quiet] [fork|official] [dev|prod] [rebuild] [nobuild] [dry] [help]
 ```
 
 | Argument | Meaning |
@@ -50,7 +50,16 @@ start-pi-web.cmd [port] [quiet] [fork|official] [dev|prod] [rebuild] [dry] [help
 | `dev` | `next dev` in the checkout: hot reload, no build, one instance per checkout (Next's `.next/dev/lock`) |
 | `prod` | serve the checkout's last production build through its own `bin/pi-web.js` |
 | `rebuild` | run the production build first (implies `prod`); refuses while a dev server holds the lock |
+| `nobuild` | start the existing production build even when the checkout is newer (skips the automatic rebuild) |
 | `dry` | print the resolved target/mode/port/fork/log and exit |
+
+**`prod` rebuilds by itself when the checkout is newer than `.next\BUILD_ID`.** The
+build bakes `web v…` / `pi v…` into the app, so a stale build keeps showing the
+previous release's numbers in the header while the checkout is already newer. The
+launcher compares `app`, `components`, `hooks`, `lib`, `public`, `proxy.ts`,
+`next.config.ts`, `package.json`, `package-lock.json` and `tsconfig.json` against
+`BUILD_ID` (test files excluded) and builds first when any is newer; a missing build
+always builds. `nobuild` skips the check, `rebuild` forces it.
 | `help` | usage |
 
 The checkout folder is `F:\documents\software\pi-web-gui` by default; override it with
