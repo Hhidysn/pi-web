@@ -15,6 +15,17 @@ Install or update them by copying all four files into `%LOCALAPPDATA%\pi-web` (n
 `pi-web.ico` and the logs). Keep them CRLF — `.gitattributes` enforces that for this
 folder, because cmd is happiest with CRLF batch files.
 
+## 本机开始菜单快捷方式
+
+2026-11-21 核对两个快捷方式。实际使用的是 `%LOCALAPPDATA%\pi-web` 下的本机脚本。
+
+| 操作 | 开始菜单快捷方式 | 本机脚本 |
+| --- | --- | --- |
+| 启动 | `C:\Users\24590\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Pi Web.lnk` | `C:\Users\24590\AppData\Local\pi-web\pi-web-start.vbs`，调用 `start-pi-web.cmd quiet prod` |
+| 停止 | `C:\Users\24590\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Pi Web (Stop).lnk` | `C:\Users\24590\AppData\Local\pi-web\stop-pi-web.cmd`，调用 `stop-pi-web.ps1` |
+
+本机启动和停止均使用 `30141`。更新已安装脚本前，先和仓库模板比较，保留本机修复。
+
 ## 模板与本机安装版本的差异（2026-10-24）
 
 本目录是可跟踪的模板，不保证与 `%LOCALAPPDATA%\pi-web` 中已安装的文件同步。本次核对，`start-pi-web.cmd`、`open-when-ready.cmd` 的哈希不同；`stop-pi-web.cmd`、`stop-pi-web.ps1`、VBS 相同。

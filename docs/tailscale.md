@@ -28,7 +28,7 @@ Android permits one system VPN at a time. If FlClash already provides it, use it
 
 蜂窝网络下 tailnet 路径可能不可用：2026-11 实测，电信/联通 5G 上 Tailscale 只能经 DERP 中继（延迟 0.6–1.9s），页面加载超时；独立 Tailscale 应用在 Wi-Fi 下正常。需要蜂窝等公网访问时的入口是 Funnel：`tailscale funnel --bg --https=443 http://127.0.0.1:30141`，手机任何网络（含流量、无需任何 VPN 应用）打开 `https://<MagicDNS hostname>/` 即可；平时关闭以收敛公网暴露。Funnel 把服务暴露到公网，必须保持 `PI_WEB_PASSWORD` 启用；`PI_WEB_ALLOWED_HOSTS` 里已有的 MagicDNS 名同时覆盖 443 与 8443。不再需要时用 `tailscale funnel --https=443 off` 关闭。2026-11 实测：电信 5G + Via 浏览器经 Funnel 可完整加载 Pi Web。
 
-经 Funnel 远程访问建议用生产构建（`start-pi-web.cmd prod`，开机脚本已默认）。开发模式的 `/api/sessions` 等响应未压缩，2MB 级 JSON 在跨洲中继链路上易中途断开，浏览器表现为会话列表 `TypeError: Failed to fetch`；生产构建自动 gzip，响应小一个量级。Windows 启动脚本将 `HEAP` 提到 14336：`next build` 在 8GB 下会堆溢出。改完代码用 `start-pi-web.cmd rebuild` 重建再切回。
+经 Funnel 远程访问建议用生产构建（`start-pi-web.cmd prod`，开机脚本已默认）。理由不是压缩：开发服务器同样启用 Next 的 `compression` 中间件，2026-12 实测 dev 的 HTML、`/_next/static` 与 API JSON 都带 `Content-Encoding: gzip`（16.4.6 起 `/api/sessions` 的压缩由 Next 自己负责，路由里那份手写 gzip 已被上游删掉，保留会被 Next 丢弃成双重压缩，#1729/#1738）。慢在别处：开发模式发的是未压缩未裁剪的客户端 JS（体积大几倍），每个路由首次访问才现场编译，改动后还要重新编译 —— 这些在跨洲中继或经 DERP 的链路上很致命。生产构建用已裁剪的打包产物和预编译路由，所以远程首屏明显更快。Windows 启动脚本将 `HEAP` 提到 14336：`next build` 在 8GB 下会堆溢出。改完代码用 `start-pi-web.cmd rebuild` 重建再切回。
 
 ## 后台通知与主屏幕入口
 

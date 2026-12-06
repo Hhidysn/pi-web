@@ -6,7 +6,28 @@
 npm run dev   # port 30141
 ```
 
+本机 Windows 启动和停止入口见 [Pi Web 开始菜单快捷方式](scripts/windows/pi-web/README.md#本机开始菜单快捷方式)。
+
 Typecheck: `node_modules/.bin/tsc --noEmit` · Lint: `npm run lint`
+
+**Running the suite on a machine that also runs pi**: a test process that inherits the
+runner's environment fails tests that have nothing to do with the code.
+`PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT` and `PI_PACKAGE_DIR` point at the
+*globally* installed `pi`, so `lib/pi-sdk-internals.ts` reports "not the package Pi Web
+resolves" and about 58 MCP tests fail; `PI_MODEL` / `PI_PROVIDER` make subagent
+integration tests spawn children against a model with no key. Strip them
+(114 failures became 67 with this alone):
+
+```bash
+env -u PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT -u PI_PACKAGE_DIR -u JITI_ALIAS \
+    -u PI_MODEL -u PI_PROVIDER -u PI_REASONING_LEVEL -u PI_SESSION_FILE -u PI_SESSION_ID \
+    -u PI_CODEMODE_MAX_WORKERS -u PI_WEB_PASSWORD \
+    npm test
+```
+
+On Windows about 45 tests fail regardless: no symlink privilege (`EPERM`), POSIX
+file modes are a no-op, `node-pty` starts no PTY, and some expectations hard-code
+POSIX paths. They pass on Linux.
 
 **Never run `next build` during dev**: it pollutes `.next/` and breaks `npm run dev`.
 
@@ -21,6 +42,16 @@ Typecheck: `node_modules/.bin/tsc --noEmit` · Lint: `npm run lint`
 ### Upgrading pi
 
 The published pi-web ships no lockfile, so its dependencies resolve afresh on install, and pi up to 1.2.0 linked its own packages with `^` ranges. Install every `@earendil-works/*` package the tree holds, the SDK's own dependencies included (`pi-codemode`, `pi-mcp`, `pi-telemetry`, …), with `npm install --save-exact`, so npm reuses those exact versions for the SDK's ranges. `lib/pi-packages.test.mjs` fails on any pi package that is not pinned that way.
+
+## Project conventions
+
+- **Before delivering a change or opening a pull request**: `npm test`, `node_modules/.bin/tsc --noEmit` and `npm run lint` (the three CI also runs). Run the browser regressions too when a change can affect interaction: `npm run test:e2e` (needs Chromium; its dev-lock check applies only in the default `dev` mode) and `npm run test:terminal` (needs Chromium and always refuses a checkout with an active dev server) — see [e2e/README.md](e2e/README.md).
+- **A test sits next to the code it covers**, same folder, `.mjs` (`lib/x.ts` → `lib/x.test.mjs`). The `test` script globs `app/**`, `components/**`, `hooks/**`, `lib/**` and `public/**`; tests in a new top-level folder need that pattern added.
+- **Every new or changed piece of user-visible UI text** goes into all three locale packages (`lib/i18n/messages/en.ts`, `zh-CN.ts`, `zh-TW.ts`); how keys, namespaces and interpolation work is in [docs/i18n.md](docs/i18n.md).
+- **Avoid new runtime dependencies; if one is unavoidable, say why** — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **New or changed UI styling uses the theme tokens in `app/globals.css`; no new colors.** The rest of the UI rules are in [CONTRIBUTING.md](CONTRIBUTING.md#ui-rules).
+- **A cross-module contract or a hard-to-reverse choice gets a numbered ADR** in `docs/adr/`; per-area traps go in `docs/agents/<area>.md` and the note links the ADR number.
+- **This checkout is a fork**: `origin` is the personal fork, `upstream` is `agegr/pi-web`. Push to `origin` when a fork branch is cleared for publishing; divergence from upstream is tracked in [docs/fork-status.zh-CN.md](docs/fork-status.zh-CN.md).
 
 ---
 
@@ -173,7 +204,7 @@ Status text, icon strokes and borders use `--danger` / `--warning` / `--success`
 
 <!-- BEGIN:nextjs-agent-rules -->
 
-# This is NOT the Next.js you know
+## This is NOT the Next.js you know
 
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
 
