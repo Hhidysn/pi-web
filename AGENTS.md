@@ -31,6 +31,20 @@ POSIX paths. They pass on Linux.
 
 **Never run `next build` during dev**: it pollutes `.next/` and breaks `npm run dev`.
 
+**A code change is not delivered until it is built, and building is the agent's job.**
+The Windows launcher serves the production build (`next start`), so the running app keeps
+reporting the version baked into `.next` — a stale `BUILD_ID` shows the previous release's
+`web v…` / `pi v…` in the header while the checkout is already newer. After a change passes
+typecheck, lint and its tests, build it and say so in the report:
+
+```bash
+NODE_OPTIONS=--max-old-space-size=14336 npm run build
+```
+
+The user restarts the launcher; they never build. Two limits: not while a dev server holds
+`.next/dev/lock` (the launcher refuses then too — stop it first), and a build writes into
+`.next`, so a `next start` running beside it serves a broken app until that restart.
+
 ### Dev server troubleshooting
 
 - First run `lsof -nP -iTCP:30141 -sTCP:LISTEN` and reuse a healthy Pi Web process. A second `next dev` on another port is no workaround: both contend for `.next/dev/lock`.
