@@ -1,38 +1,36 @@
 # Windows launcher for this checkout
 
-Copies of the launcher that runs this fork on the user's Windows machine. They live
-outside the repository on purpose — the installed copies are machine state:
+The launcher lives in the checkout: the Start-menu shortcuts, the Stop shortcut and the
+boot entry all point at the files in this folder, so there is one copy to edit and no
+installed version to keep in sync. Machine state stays outside the repository.
 
 ```
-Desktop / Start-menu shortcut "Pi Web"
-  -> wscript %LOCALAPPDATA%\pi-web\pi-web-start.vbs   (no window, reports a failure)
-     -> %LOCALAPPDATA%\pi-web\start-pi-web.cmd quiet
-        -> this checkout (next dev, or its production build)
+Start-menu "Pi Web" (and the Startup folder's copy)
+  -> wscript scripts\windows\pi-web\pi-web-start.vbs   (no window, reports a failure)
+     -> scripts\windows\pi-web\start-pi-web.cmd quiet prod
+        -> this checkout's production build (bin/pi-web.js)
         -> or the installed npm package @agegr/pi-web ("official")
 ```
 
-Install or update them by copying all four files into `%LOCALAPPDATA%\pi-web` (next to
-`pi-web.ico` and the logs). Keep them CRLF — `.gitattributes` enforces that for this
-folder, because cmd is happiest with CRLF batch files.
+Logs, the run/stop markers and the icon live in `%LOCALAPPDATA%\pi-web` (override that
+folder with `PI_WEB_STATE`), so a launcher run from the checkout never writes into it.
+Keep the scripts CRLF — `.gitattributes` enforces that for this folder.
 
-## 本机开始菜单快捷方式
+## Shortcuts on this machine
 
-2026-11-21 核对两个快捷方式。实际使用的是 `%LOCALAPPDATA%\pi-web` 下的本机脚本。
-
-| 操作 | 开始菜单快捷方式 | 本机脚本 |
+| What | Shortcut | Points at |
 | --- | --- | --- |
-| 启动 | `C:\Users\24590\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Pi Web.lnk` | `C:\Users\24590\AppData\Local\pi-web\pi-web-start.vbs`，调用 `start-pi-web.cmd quiet prod` |
-| 停止 | `C:\Users\24590\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Pi Web (Stop).lnk` | `C:\Users\24590\AppData\Local\pi-web\stop-pi-web.cmd`，调用 `stop-pi-web.ps1` |
+| Start | `…\Start Menu\Programs\Pi Web.lnk` | `wscript.exe "…\scripts\windows\pi-web\pi-web-start.vbs"` |
+| Stop | `…\Start Menu\Programs\Pi Web (Stop).lnk` | `…\scripts\windows\pi-web\stop-pi-web.cmd` |
+| Boot | `…\Start Menu\Programs\Startup\Pi Web.lnk` | the same VBS as Start |
 
-本机启动和停止均使用 `30141`。更新已安装脚本前，先和仓库模板比较，保留本机修复。
+All three use port 30141. `%LOCALAPPDATA%\pi-web\legacy-installed\` holds the copies
+that used to live in that folder (retired 2026-12-06): nothing points at them any more,
+and the fixes they carried — the `/open-dev.html` entry, the `/api/web-auth` readiness
+probe, the per-run stop marker, `shift /1`, the PowerShell array return — were merged
+back into this folder first.
 
-## 模板与本机安装版本的差异（2026-10-24）
-
-本目录是可跟踪的模板，不保证与 `%LOCALAPPDATA%\pi-web` 中已安装的文件同步。本次核对，`start-pi-web.cmd`、`open-when-ready.cmd` 的哈希不同；`stop-pi-web.cmd`、`stop-pi-web.ps1`、VBS 相同。
-
-已安装版本会在 fork 开发模式下打开 `/open-dev.html`，并以 `/api/web-auth` 的成功 HTTP 响应作为就绪条件。此处模板仍打开 `/`；其 `curl` 探测没有 `-f`，无 curl 时还会退回端口监听检测。因此直接用模板覆盖本机文件，会丢失上述启动修复。模板同步前应先比较两份文件。
-
-相关实现与上游反馈边界见 [当前分支差异](../../../docs/fork-status.zh-CN.md)。
+Related: [the fork's own notes](../../../docs/fork-status.zh-CN.md).
 
 ## `start-pi-web.cmd`
 
@@ -42,16 +40,18 @@ start-pi-web.cmd [port] [quiet] [fork|official] [dev|prod] [rebuild] [nobuild] [
 
 | Argument | Meaning |
 | --- | --- |
-| *(none)* | fork, dev mode, port 30141 |
+| *(none)* | fork, prod mode, port 30141 |
 | `<port>` | any non-keyword argument is the listen port (1-65535) |
 | `quiet` | no console output of its own; output goes to `pi-web-<port>.log` (the shortcut hides the window through the VBS, not through this flag) |
 | `fork` | the checkout below (default) |
 | `official` | the npm package `@agegr/pi-web` on PATH |
-| `dev` | `next dev` in the checkout: hot reload, no build, one instance per checkout (Next's `.next/dev/lock`) |
-| `prod` | serve the checkout's last production build through its own `bin/pi-web.js` |
+| `dev` | `next dev` in the checkout: hot reload, no build, one instance per checkout (Next's `.next/dev/lock`); opens `/open-dev.html` |
+| `prod` | serve the checkout's last production build through its own `bin/pi-web.js` (default) |
 | `rebuild` | run the production build first (implies `prod`); refuses while a dev server holds the lock |
 | `nobuild` | start the existing production build even when the checkout is newer (skips the automatic rebuild) |
 | `dry` | print the resolved target/mode/port/fork/log and exit |
+
+| `help` | usage |
 
 **`prod` rebuilds by itself when the checkout is newer than `.next\BUILD_ID`.** The
 build bakes `web v…` / `pi v…` into the app, so a stale build keeps showing the
@@ -60,7 +60,7 @@ launcher compares `app`, `components`, `hooks`, `lib`, `public`, `proxy.ts`,
 `next.config.ts`, `package.json`, `package-lock.json` and `tsconfig.json` against
 `BUILD_ID` (test files excluded) and builds first when any is newer; a missing build
 always builds. `nobuild` skips the check, `rebuild` forces it.
-| `help` | usage |
+
 
 The checkout folder is `F:\documents\software\pi-web-gui` by default; override it with
 the `PI_WEB_FORK` environment variable or by editing the `FORK` line. Every internal
@@ -77,7 +77,7 @@ Behaviour worth knowing:
   port; it does not depend on `netstat` or the reported `State`, both of which can be
   blank for a working loopback listener on this Windows installation. A stale Pi Web
   process with no listener is reported with the exact stop command.
-- One log per port (`pi-web-<port>.log`), so a second instance never truncates or locks
+- One log per port in `%LOCALAPPDATA%\pi-web` (`pi-web-<port>.log`), so a second instance never truncates or locks
   the first one's log. Argument errors before the port is known go to
   `pi-web-launcher.log`. Launcher lifecycle messages always go to
   `pi-web-launcher.log`, so a repeated click never writes into a running server's log.

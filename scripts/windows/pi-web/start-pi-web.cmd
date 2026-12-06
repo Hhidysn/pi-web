@@ -8,8 +8,8 @@ rem  Usage:  start-pi-web.cmd [port] [quiet] [fork|official] [dev|prod] [rebuild
 rem
 rem  TARGET   fork     = this checkout (default; override the folder with PI_WEB_FORK)
 rem           official = the npm package @agegr/pi-web on PATH
-rem  MODE     dev      = hot reload, no build needed (default for the fork)
-rem           prod     = serve the last production build
+rem  MODE     dev      = hot reload, no build needed
+rem           prod     = serve the last production build (default)
 rem  REBUILD  build the fork first, then serve it (implies prod)
 rem  DRY      print the resolved settings and exit without starting anything
 rem
@@ -43,6 +43,11 @@ if not defined FORK set "FORK=F:\documents\software\pi-web-gui"
 set "HEAP=14336"
 
 set "BASE=%~dp0"
+rem State (logs, run and stop markers) lives outside the checkout, so the launcher
+rem can run from the repository without writing into it.
+set "STATE=%LOCALAPPDATA%\pi-web"
+if defined PI_WEB_STATE set "STATE=%PI_WEB_STATE%"
+if not exist "%STATE%" mkdir "%STATE%" 2>nul
 
 :args
 if "%~1"=="" goto argsdone
@@ -74,12 +79,14 @@ goto args
 :argsdone
 if not defined PORT set "PORT=30141"
 rem one log per port, so two instances never truncate or lock each other
-set "LOG=%BASE%pi-web-%PORT%.log"
-set "LAUNCH_LOG=%BASE%pi-web-launcher.log"
+set "LOG=%STATE%\pi-web-%PORT%.log"
+set "LAUNCH_LOG=%STATE%\pi-web-launcher.log"
 if "%REBUILD%"=="1" set "MODE=prod"
-if not defined MODE set "MODE=dev"
+if not defined MODE set "MODE=prod"
 if "%REBUILD%"=="1" if /i "%TARGET%"=="official" goto badcombo
 set "URL=http://127.0.0.1:%PORT%"
+rem A standalone dev entry removes stale Pi Web asset caches before loading Next.
+if /i "%TARGET%"=="fork" if /i "%MODE%"=="dev" if exist "%FORK%\public\open-dev.html" set "URL=http://127.0.0.1:%PORT%/open-dev.html"
 
 if "%DRY%"=="1" (
   echo target   : %TARGET%
@@ -89,6 +96,7 @@ if "%DRY%"=="1" (
   echo quiet    : %QUIET%
   echo fork dir : %FORK%
   echo log      : %LOG%
+  echo browser  : %URL%
   exit /b 0
 )
 
@@ -123,6 +131,14 @@ exit /b 1
 
 :portfree
 
+rem 每次启动使用独立标记，旧的停止记录不能掩盖新进程的异常。
+set "RUN_ID="
+for /f %%R in ('powershell -NoProfile -Command "[guid]::NewGuid().ToString('N')"') do set "RUN_ID=%%R"
+if not defined RUN_ID goto fail
+set "RUN_FILE=%STATE%\pi-web-%PORT%.run"
+set "STOP_FILE=%STATE%\pi-web-%PORT%-%RUN_ID%.stop"
+>"%RUN_FILE%" echo %RUN_ID%
+
 if /i "%TARGET%"=="official" goto run_official
 if /i "%MODE%"=="prod" goto run_fork_prod
 goto run_fork_dev
@@ -142,7 +158,7 @@ if exist "%FORK%\.next\dev\lock" call :log "[i] A dev server already runs in thi
 call :initlog "fork dev on port %PORT%"
 call :log "[i] target: fork (dev mode) from %FORK%"
 pushd "%FORK%" || goto failpushd
-start "" /b cmd.exe /d /c call "%BASE%open-when-ready.cmd" %PORT%
+start "" /b cmd.exe /d /c call "%BASE%open-when-ready.cmd" %PORT% "%URL%"
 if "%QUIET%"=="1" (
   node "node_modules\next\dist\bin\next" dev -H 127.0.0.1 -p %PORT% >> "%LOG%" 2>&1
 ) else (
@@ -202,6 +218,9 @@ if not exist "%FORK%\.next\BUILD_ID" (
 call :initlog "fork prod on port %PORT%"
 call :log "[i] target: fork (production build) from %FORK%"
 pushd "%FORK%" || goto failpushd
+rem pi-web.js spawns `next start` as a child that inherits env, so NODE_OPTIONS
+rem is the lever that actually reaches it; the flag on the parent is harmless.
+set "NODE_OPTIONS=--max-old-space-size=%HEAP%"
 if "%QUIET%"=="1" (
   node "bin\pi-web.js" --port %PORT% >> "%LOG%" 2>&1
 ) else (
@@ -238,6 +257,15 @@ set "RC=%ERRORLEVEL%"
 goto stopped
 
 :stopped
+rem 等待 Stop 确认 taskkill 成功；失败或超时仍保留原退出码。
+if exist "%STOP_FILE%" (
+  powershell -NoProfile -Command "$limit = [DateTime]::UtcNow.AddSeconds(5); do { $state = [IO.File]::ReadAllText($env:STOP_FILE).Trim(); if ($state -in 'stopped', 'failed') { break }; Start-Sleep -Milliseconds 50 } while ([DateTime]::UtcNow -lt $limit); if ($state -eq 'stopped') { exit 0 }; exit 1"
+  if not errorlevel 1 set "RC=0"
+  del "%STOP_FILE%"
+)
+set "ACTIVE_RUN_ID="
+if exist "%RUN_FILE%" set /p "ACTIVE_RUN_ID=" <"%RUN_FILE%"
+if "%ACTIVE_RUN_ID%"=="%RUN_ID%" del "%RUN_FILE%"
 if "%QUIET%"=="0" (
   echo.
   echo ============================================
@@ -256,8 +284,8 @@ echo     port      listen port, 1-65535 (default 30141)
 echo     quiet     output goes to pi-web.log (the desktop shortcut also hides the window)
 echo     fork      start %FORK%   (default)
 echo     official  start the npm package @agegr/pi-web
-echo     dev       fork with hot reload, no build needed (default)
-echo     prod      fork from its last production build
+echo     dev       fork with hot reload, no build needed
+echo     prod      fork from its last production build (default)
 echo     rebuild   run the fork's production build first (implies prod)
 echo     nobuild   start the existing production build even when source is newer
 echo     dry       print the resolved settings and exit

@@ -94,7 +94,7 @@ function Add-ProcessTree {
         }
     } while ($added)
 
-    return $selected
+    return ,$selected
 }
 
 $state = Get-PiWebState
