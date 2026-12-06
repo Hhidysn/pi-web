@@ -3,12 +3,13 @@
  *
  * The extension nests a run's session below the parent session's own file, in a
  * directory named after it: `<sessions>/<project>/<timestamp>_<parent id>/<run id>/run-<n>/session.jsonl`
- * (its executor builds `sessionRoot/run-${index ?? 0}/session.jsonl`). Nothing
- * inside such a file says whose run it is: its header carries no `parentSession`
- * and the extension writes no pi-web subagent marker (`lib/subagents.ts`), so
- * this layout is the whole relation. The session id inside is unrelated to both
- * directory names, and the filename never carries it, so only the header can
- * answer an id lookup.
+ * (its executor builds `sessionRoot/run-${index ?? 0}/session.jsonl`). The layout
+ * is the relation: it stays authoritative since pi-subagents 0.90, which also
+ * writes `parentSession` into a run's header (until 0.76 it wrote neither that
+ * nor a pi-web subagent marker, `lib/subagents.ts`), where the header only makes
+ * the parent id exact. The session id inside is unrelated to both directory
+ * names, and the filename never carries it, so only the header can answer an id
+ * lookup.
  *
  * Limits, both deliberate: the extension's own run status remains the live
  * source for a run's state (a nested row's status is `interrupted`, which the

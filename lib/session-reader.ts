@@ -219,14 +219,20 @@ function resolveScannedSessionRelation(
   const originSessionId = scanned.parentSessionPath
     ? pathToId.get(sessionPathKey(scanned.parentSessionPath))
     : undefined;
-  if (!scanned.parentSessionPath) {
-    // A pi-subagents extension run carries neither `parentSession` nor a
-    // pi-web marker: only its layout below the parent session's own directory
-    // says whose run it is. pi-web's own subagents keep their read entries as
-    // the authority.
-    const nested = nestedSubagentRelation(scanned.path);
-    return { originSessionId, subagent: nested, side: null };
+  // The extension's layout decides first. Since pi-subagents 0.90 a run's
+  // header also names its parent (`parentSession`), and reading that as a fork
+  // put every run in the sidebar as a row of its own; the directory it lives in
+  // still says what it is, so the header only makes the parent id exact when it
+  // resolves. pi-web's own subagents keep their read entries as the authority.
+  const nested = nestedSubagentRelation(scanned.path);
+  if (nested) {
+    return {
+      originSessionId,
+      subagent: originSessionId ? { ...nested, parentSessionId: originSessionId } : nested,
+      side: null,
+    };
   }
+  if (!scanned.parentSessionPath) return { originSessionId, subagent: null, side: null };
 
   const cached = scannedSubagentRuns.get(scanned);
   if (cached !== undefined) return { originSessionId, ...cached };
