@@ -1,5 +1,6 @@
+import { isRecord } from "./is-record";
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-type ThinkingLevel = typeof EFFORT_LEVELS[number] | "off";
+type EffortLevel = typeof EFFORT_LEVELS[number];
 
 export interface DiscoveredModel {
   id: string;
@@ -9,26 +10,30 @@ export interface DiscoveredModel {
   // a gateway that publishes `reasoning: false` has to reach models.json as
   // `false`, not as a missing key.
   reasoning?: boolean;
-  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
+  thinkingLevelMap?: Partial<Record<EffortLevel | "off", string | null>>;
+  input?: string[];
   contextWindow?: number;
   maxTokens?: number;
 }
 
 // Only fields whose meaning does not vary between gateways. `max_tokens` is
 // left out: LiteLLM, for one, fills it with either the input or output limit.
+// So is `pricing`: Vercel AI Gateway quotes `input` per token, Chutes quotes
+// `prompt` per million.
 const CONTEXT_WINDOW_FIELDS = [
   "context_length", "contextLength", "context_window", "contextWindow",
   "max_model_len", "max_input_tokens", "inputTokenLimit",
 ];
 const MAX_TOKENS_FIELDS = ["max_output_tokens", "maxOutputTokens", "max_completion_tokens", "outputTokenLimit"];
 const REASONING_FIELDS = ["supports_reasoning", "supportsReasoning", "reasoning", "thinking"];
-// Gateways name the advertised levels differently: a plain list of pi's own
-// levels, or objects naming one (`supported_reasoning_levels`).
-const EFFORT_LIST_FIELDS = ["supported_efforts", "supportedEfforts", "supported_reasoning_levels"];
+// Every spelling of the effort list; the first one that is an array wins.
+// `effort.supported_levels` nests it beside the gateway's default level (#1791),
+// and a gateway may publish it under `supported_reasoning_levels` instead.
+const EFFORT_LIST_FIELDS = ["supported_efforts", "supportedEfforts", "reasoning_levels", "supported_reasoning_levels"];
+const EFFORT_OBJECT_LIST_FIELDS = ["supported_levels", "supportedLevels"];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+// pi's models.json accepts `text` and `image`; a gateway may advertise more.
+const INPUT_MODALITIES = new Set(["text", "image"]);
 
 function cleanString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -43,6 +48,7 @@ function firstPositiveInteger(value: Record<string, unknown>, fields: readonly s
   return undefined;
 }
 
+/** A level entry is a plain level name, or an object naming one (`{ effort }`). */
 function advertisedLevel(entry: unknown): string | undefined {
   if (typeof entry === "string") return cleanString(entry);
   if (isRecord(entry)) return cleanString(entry.effort);
@@ -64,17 +70,47 @@ function reasoningFromValue(value: Record<string, unknown>): boolean | undefined
 }
 
 /**
- * An advertised level list names pi's own levels, which pi sends as the effort
- * when thinkingLevelMap has no entry. Every level of EFFORT_LEVELS is written:
- * an advertised one maps to itself, the rest are unsupported (null) — `xhigh` /
- * `max` need an entry to be offered at all. `off` is one of pi's levels too, but
- * the key is written only when the list names it: a list that does not say
- * whether thinking can be turned off leaves `off` untouched. Levels pi does not
- * know (`none`, `ultra`) are dropped, and a list naming none of pi's levels maps
- * nothing.
+ * `modalities.input` (models.dev and pi's own metadata), `input_modalities`
+ * (bare, or under OpenRouter's `architecture`) or a bare `input` array names
+ * what the model takes. Only the modalities pi knows survive; a list naming
+ * none of them says nothing, and `["image"]` is kept as advertised — guessing
+ * `text` back in would override what the gateway said.
+ */
+function inputListFromValue(value: Record<string, unknown>): unknown[] | undefined {
+  const { modalities, architecture } = value;
+  const candidates = [
+    isRecord(modalities) ? modalities.input : undefined,
+    value.input_modalities,
+    isRecord(architecture) ? architecture.input_modalities : undefined,
+    value.input,
+  ];
+  return candidates.find(Array.isArray);
+}
+
+function inputFromValue(value: Record<string, unknown>): string[] | undefined {
+  const list = inputListFromValue(value);
+  if (!list) return undefined;
+  const input = Array.from(new Set(list
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim().toLocaleLowerCase())
+    .filter((entry) => INPUT_MODALITIES.has(entry))));
+  return input.length ? input : undefined;
+}
+
+/**
+ * An advertised effort list names pi's own levels, which pi sends as the
+ * effort when thinkingLevelMap has no entry. Every level it leaves out is
+ * marked unsupported (null), and `xhigh` / `max` need an entry to be offered at
+ * all. `off` is one of pi's levels too, but the key is written only when the
+ * list names it: a list that does not say whether thinking can be turned off
+ * leaves `off` untouched. A list naming none of pi's levels maps nothing.
  */
 function thinkingLevelMapFromEfforts(value: Record<string, unknown>): DiscoveredModel["thinkingLevelMap"] {
-  const list = EFFORT_LIST_FIELDS.map((field) => value[field]).find(Array.isArray);
+  const effort = value.effort;
+  const list = [
+    ...EFFORT_LIST_FIELDS.map((field) => value[field]),
+    ...(isRecord(effort) ? EFFORT_OBJECT_LIST_FIELDS.map((field) => effort[field]) : []),
+  ].find(Array.isArray);
   if (!list) return undefined;
   const advertised = new Set<string>();
   for (const entry of list) {
@@ -83,7 +119,10 @@ function thinkingLevelMapFromEfforts(value: Record<string, unknown>): Discovered
   }
   if (!EFFORT_LEVELS.some((level) => advertised.has(level))) return undefined;
   const map: NonNullable<DiscoveredModel["thinkingLevelMap"]> = {};
-  for (const level of EFFORT_LEVELS) map[level] = advertised.has(level) ? level : null;
+  for (const level of EFFORT_LEVELS) {
+    if (!advertised.has(level)) map[level] = null;
+    else if (level === "xhigh" || level === "max") map[level] = level;
+  }
   if (advertised.has("off")) map.off = "off";
   return map;
 }
@@ -92,11 +131,13 @@ function capabilitiesFromValue(value: Record<string, unknown>): Omit<DiscoveredM
   const reasoning = reasoningFromValue(value);
   // A level list only means something for a model that can reason at all.
   const thinkingLevelMap = reasoning === true ? thinkingLevelMapFromEfforts(value) : undefined;
+  const input = inputFromValue(value);
   const contextWindow = firstPositiveInteger(value, CONTEXT_WINDOW_FIELDS);
   const maxTokens = firstPositiveInteger(value, MAX_TOKENS_FIELDS);
   return {
     ...(reasoning === undefined ? {} : { reasoning }),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    ...(input ? { input } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(maxTokens ? { maxTokens } : {}),
   };
@@ -148,6 +189,11 @@ export function parseDiscoveredModels(value: unknown): DiscoveredModel[] {
   }));
 }
 
+// A Google base URL's own API version (`/v1`, `/v1beta`, `/v1alpha`, `/v1beta1`):
+// pi sends Google requests under the base URL as given (apiVersion ""), so the
+// model list is there too. Anthropic's SDK adds `/v1` to its base URL itself.
+const GOOGLE_API_VERSION_SEGMENT = /\/v\d+(?:(?:alpha|beta)\d*)?$/i;
+
 export function buildModelsListUrl(baseUrl: string, api: string): URL {
   const url = new URL(baseUrl.trim());
   const trimmedPath = url.pathname.replace(/\/+$/, "");
@@ -155,7 +201,7 @@ export function buildModelsListUrl(baseUrl: string, api: string): URL {
   if (!/\/models$/i.test(trimmedPath)) {
     let path = trimmedPath;
     if (api === "anthropic-messages" && !/\/v\d+(?:beta)?$/i.test(path)) path += "/v1";
-    if (api === "google-generative-ai" && !/\/v\d+(?:beta)?$/i.test(path)) path += "/v1beta";
+    if (api === "google-generative-ai" && !GOOGLE_API_VERSION_SEGMENT.test(path)) path += "/v1beta";
     url.pathname = `${path}/models`.replace(/\/+/g, "/");
   }
 

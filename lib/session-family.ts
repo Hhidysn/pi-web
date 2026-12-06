@@ -8,11 +8,12 @@ export const SIDE_SESSION_NAME = "Side chat";
 
 const SIDE_NAME_MAX_LENGTH = 40;
 
-/** Text as a side chat's name: its first line, shortened. */
+/** Text as a side chat's name: its first line, shortened by code points so a surrogate pair is never split. */
 export function sideChatNameFromText(text: string): string | null {
   const line = text.trim().split("\n")[0].trim();
   if (!line) return null;
-  return line.length > SIDE_NAME_MAX_LENGTH ? `${line.slice(0, SIDE_NAME_MAX_LENGTH).trimEnd()}…` : line;
+  const points = Array.from(line);
+  return points.length > SIDE_NAME_MAX_LENGTH ? `${points.slice(0, SIDE_NAME_MAX_LENGTH).join("").trimEnd()}…` : line;
 }
 
 /** A side chat's name from a message it is sent. Commands name nothing. */
@@ -116,6 +117,26 @@ export function getSessionFamily(
     family.root.id === sessionId
     || family.subagents.some((session) => session.id === sessionId)
   )) ?? null;
+}
+
+/**
+ * The Agents strip under the chat toolbar (#1658): while the main chat shows a member of a
+ * family other than its root, every member in creation order, so the chips never move as runs
+ * start and end. On the root only while the strip is locked and the family has a member; null
+ * otherwise, and while the main chat shows no family member.
+ */
+export function getAgentStripMembers(
+  family: SessionFamily | null,
+  selectedSessionId: string | null | undefined,
+  locked = false,
+): SessionInfo[] | null {
+  if (!family || !selectedSessionId) return null;
+  if (family.root.id === selectedSessionId) {
+    if (!locked || family.subagents.length === 0) return null;
+  } else if (!family.subagents.some((session) => session.id === selectedSessionId)) {
+    return null;
+  }
+  return [...family.subagents].sort((a, b) => a.created.localeCompare(b.created) || a.id.localeCompare(b.id));
 }
 
 /** Subagents of a family that the sidebar's running poll lists. */

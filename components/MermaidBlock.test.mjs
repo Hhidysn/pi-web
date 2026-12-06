@@ -10,7 +10,7 @@ const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { MermaidBlock, CodeBlock, downloadMermaidSvg } = await jiti.import("./MermaidBlock.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-const { loadPrismLanguages } = await jiti.import("@/lib/prism-languages");
+const { loadPrismLanguage } = await jiti.import("@/lib/prism-languages");
 
 // Simple sequenceDiagram for testing
 const mermaidSrc = `sequenceDiagram
@@ -71,14 +71,13 @@ function renderCode(props) {
 
 /** Each line's number, read off the row that pairs it with its text. */
 function lineRows(html) {
-  return [...html.matchAll(/<span class="markdown-code-line"><span class="linenumber react-syntax-highlighter-line-number"[^>]*>(\d+)<\/span><span class="(?:token )?markdown-code-line-text"/g)]
+  return [...html.matchAll(/<span class="markdown-code-line"><span class="markdown-code-line-number" data-line-number="(\d+)"[^>]*><\/span><span class="(?:token )?markdown-code-line-text"/g)]
     .map((match) => match[1]);
 }
 
-/** The code as the page shows it: the lines' text without their numbers. */
+/** The code as the page shows it: the lines' text without their generated numbers. */
 function shownCode(html) {
   return html.match(/<code\b[^>]*>([\s\S]*)<\/code>/)[1]
-    .replace(/<span class="linenumber[^>]*>\d+<\/span>/g, "")
     .replace(/<[^>]+>/g, "")
     .replaceAll("&quot;", "\"").replaceAll("&#x27;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
@@ -89,7 +88,8 @@ test("CodeBlock renders the same numbered lines without tokens until the Prism l
   const html = renderCode({ code: "const x = 1;\nlet y = 2;", lang: "javascript" });
 
   assert.doesNotMatch(html, /class="token/);
-  assert.equal(html.match(/react-syntax-highlighter-line-number/g)?.length, 2);
+  assert.deepEqual(lineRows(html), ["1", "2"]);
+  assert.doesNotMatch(html, />1<\/span>|>2<\/span>/);
   assert.match(html, /const x = 1;/);
   const fallback = renderCode({ code: wrapSample, lang: "javascript" });
   assert.deepEqual(lineRows(fallback), ["1", "2", "3", "4"]);
@@ -97,7 +97,7 @@ test("CodeBlock renders the same numbered lines without tokens until the Prism l
 });
 
 test("CodeBlock highlights code when not streaming", async () => {
-  await loadPrismLanguages();
+  await loadPrismLanguage("javascript");
   const html = renderCode({ code: "const x = 1;", lang: "javascript" });
 
   assert.match(html, /class="token/);
@@ -124,6 +124,16 @@ test("CodeBlock keeps a block comment's color on every line it spans", () => {
   assert.ok(first);
   assert.equal(middle, first);
   assert.deepEqual(lineRows(html), ["1", "2", "3", "4"]);
+});
+
+test("a streaming fence shows all its text in 64-line pieces, only the last one live", () => {
+  const code = Array.from({ length: 150 }, (_, i) => `line ${i}`).join("\n");
+  const html = renderCode({ code, lang: "text", isStreaming: true });
+  const pieces = [...html.matchAll(/<span class="markdown-code-stream-chunk( is-frozen)?">([^<]*)<\/span>/g)];
+  assert.deepEqual(pieces.map((m) => !!m[1]), [true, true, false]);
+  // Pieces are blocks: the line break between them is the block boundary.
+  assert.equal(pieces.map((m) => m[2]).join("\n"), code);
+  assert.equal(pieces[0][2], code.split("\n").slice(0, 64).join("\n"));
 });
 
 test("CodeBlock owns the pre background without a competing shorthand", () => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { terminalFontSize, useChatAppearance } from "@/hooks/useChatAppearance";
@@ -10,17 +10,10 @@ import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
 import { readFontWeight } from "@/lib/font-preferences";
 import { createTerminalWriter, terminalRequest } from "@/lib/terminal-client";
 import { pageId, trackEventSource } from "@/lib/page-debug";
-import {
-  applyTerminalModifiers,
-  NO_TERMINAL_MODIFIERS,
-  terminalExtraKeySequence,
-  type TerminalExtraKey,
-  type TerminalModifier,
-  type TerminalModifiers,
-} from "@/lib/terminal-extra-keys";
+import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import type { TerminalEvent } from "@/lib/terminal-manager";
 import { TERMINAL_XTERM_THEMES } from "@/lib/terminal-theme";
-import { TerminalExtraKeys, useTerminalExtraKeysVisible } from "./TerminalExtraKeys";
+import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
 import type { TerminalTab } from "./terminal-tab-state";
 
 interface Props {
@@ -29,6 +22,12 @@ interface Props {
   onRestart: () => void;
   onClosed: () => void;
   onCloseError: () => void;
+}
+
+function shouldAutofocusTerminal() {
+  // On touch devices, let a real tap focus xterm and open the software keyboard.
+  // Programmatic focus can leave iOS focused without showing its keyboard.
+  return window.matchMedia("(pointer: fine)").matches;
 }
 
 export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }: Props) {
@@ -44,8 +43,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   const [error, setError] = useState<string | null>(null);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [reconnectKey, setReconnectKey] = useState(0);
-  const [modifiers, setModifiers] = useState<TerminalModifiers>(NO_TERMINAL_MODIFIERS);
-  const modifiersRef = useRef(modifiers);
+  const { modifiers, consumeModifiers, toggleModifier } = useTerminalModifiers();
   const showExtraKeys = useTerminalExtraKeysVisible();
   const theme = useTerminalTheme();
   const themeRef = useRef(theme);
@@ -55,24 +53,11 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   fontSizeRef.current = fontSize;
   const refitRef = useRef<() => void>(() => {});
 
-  const consumeModifiers = useCallback(() => {
-    const current = modifiersRef.current;
-    if (current.ctrl || current.alt) {
-      modifiersRef.current = NO_TERMINAL_MODIFIERS;
-      setModifiers(NO_TERMINAL_MODIFIERS);
-    }
-    return current;
-  }, []);
   const sendExtraKey = (key: TerminalExtraKey) => {
     const terminal = terminalRef.current;
     if (!terminal) return;
     const sequence = terminalExtraKeySequence(key, consumeModifiers(), terminal.modes.applicationCursorKeysMode);
     terminal.input(sequence, true);
-  };
-  const toggleModifier = (modifier: TerminalModifier) => {
-    const next = { ...modifiersRef.current, [modifier]: !modifiersRef.current[modifier] };
-    modifiersRef.current = next;
-    setModifiers(next);
   };
 
   useEffect(() => {
@@ -84,6 +69,14 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     let connected = false;
     let exited = false;
     let inputFailed = false;
+    // Each connection's first output is history: what the shell printed before this page
+    // connected. xterm answers the questions in it again (cursor position, colours, device
+    // attributes) and the programs that asked have gone, so the shell would take the answers
+    // as typing. Nothing xterm emits is sent while history is being drawn. A shell this panel
+    // just started has had no page yet: it may still be waiting for the answer (fish 4.1+ asks
+    // for the device attributes at startup), so its first output is answered.
+    let awaitingHistory = false;
+    let drawingHistory = 0;
     setStatus("connecting");
     setError(null);
     setExitCode(null);
@@ -127,7 +120,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     });
     writerRef.current = writer;
     const onData = terminal.onData((data) => {
-      if (connected && !exited && !inputFailed) writer.write(applyTerminalModifiers(data, consumeModifiers()));
+      if (connected && !exited && !inputFailed && !drawingHistory) writer.write(applyTerminalModifiers(data, consumeModifiers()));
     });
     const fitAndResize = () => {
       if (!container.offsetWidth || !container.offsetHeight) return;
@@ -159,9 +152,16 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       events.onmessage = (message) => {
         const event = JSON.parse(message.data) as TerminalEvent;
         if (event.type === "output") {
+          const history = awaitingHistory;
+          awaitingHistory = false;
           if (event.reset) terminal.reset();
           else if (offset !== undefined && event.offset <= offset) return;
-          terminal.write(event.data);
+          if (history && event.data) {
+            drawingHistory += 1;
+            terminal.write(event.data, () => { drawingHistory -= 1; });
+          } else {
+            terminal.write(event.data);
+          }
           offset = event.offset;
         } else {
           exited = true;
@@ -173,13 +173,15 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
         }
       };
       events.onopen = () => {
+        // Also runs when the browser reconnects the stream by itself.
+        awaitingHistory = restored || reconnectKey > 0 || offset !== undefined;
         connected = true;
         if (inputFailed) return;
         terminal.options.disableStdin = false;
         setStatus("ready");
         fitAndResize();
         writer.resize(Math.max(2, terminal.cols), Math.max(2, terminal.rows));
-        if (container.offsetWidth && container.offsetHeight) terminal.focus();
+        if (shouldAutofocusTerminal() && container.offsetWidth && container.offsetHeight) terminal.focus();
       };
       events.onerror = () => {
         if (disposed || exited) return;
@@ -250,7 +252,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   }, [fontSize]);
 
   useEffect(() => {
-    if (active) terminalRef.current?.focus();
+    if (active && shouldAutofocusTerminal()) terminalRef.current?.focus();
   }, [active]);
 
   useEffect(() => {

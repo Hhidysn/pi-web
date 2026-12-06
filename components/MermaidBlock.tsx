@@ -8,10 +8,10 @@ import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
-import { usePrismLanguages } from "@/hooks/usePrismLanguages";
+import { usePrismLanguage } from "@/hooks/usePrismLanguages";
 import { copyText } from "@/lib/clipboard";
 import { takeHighlightBudget, waitForHighlight } from "@/lib/highlight-queue";
-import { prismLanguagesLoaded } from "@/lib/prism-languages";
+import { prismLanguageReady } from "@/lib/prism-languages";
 
 interface MermaidBlockProps {
   code: string;
@@ -149,15 +149,18 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
   );
 }
 
-// What a previewed fence (mermaid here, svg in components/SvgBlock.tsx) shares:
+// What a previewed fence (mermaid here, svg in components/SvgBlock.tsx,
+// plantuml in components/PlantUmlBlock.tsx) shares:
 // the header with its toggle and download button, and the zoom viewer.
 
-export function PreviewToggleButton({ isStreaming, previewVisible, onToggle, title }: {
+export function PreviewToggleButton({ isStreaming, previewVisible, onToggle, title, previewLabel }: {
   isStreaming?: boolean;
   previewVisible: boolean;
   onToggle: () => void;
   /** What a click shows: the source while the preview is visible, else the preview. */
   title: string;
+  /** The label that turns the preview on, when "Preview" would not say enough. */
+  previewLabel?: string;
 }) {
   const { t } = useI18n();
   return (
@@ -168,7 +171,7 @@ export function PreviewToggleButton({ isStreaming, previewVisible, onToggle, tit
       title={isStreaming ? t("i18n.previewAfterStreaming") : title}
       className={["markdown-code-action", previewVisible ? "is-active" : ""].filter(Boolean).join(" ")}
     >
-      {previewVisible ? t("i18n.source") : t("i18n.preview")}
+      {previewVisible ? t("i18n.source") : previewLabel ?? t("i18n.preview")}
     </button>
   );
 }
@@ -190,7 +193,7 @@ export function SvgDownloadButton({ onClick }: { onClick: () => void }) {
 
 export function PreviewFrame({ lang, actions, children }: { lang: string; actions: ReactNode; children: ReactNode }) {
   return (
-    <div className="markdown-code-block">
+    <div className="markdown-code-block" dir="ltr">
       <div className="markdown-code-header">
         <span className="markdown-code-lang">{lang}</span>
         <div className="markdown-code-actions">{actions}</div>
@@ -239,7 +242,7 @@ export function DiagramZoomDialog({ title, label, onClose, children }: {
         onClose();
       }}
     >
-      <div className="mermaid-zoom-layout">
+      <div className="mermaid-zoom-layout motion-open-dialog">
         <div className="mermaid-zoom-toolbar">
           <span className="mermaid-zoom-title">{title}</span>
           <div className="mermaid-zoom-actions">
@@ -345,11 +348,55 @@ function renderCodeLines({ rows, stylesheet, useInlineStyles }: CodeLinesProps) 
     };
     return (
       <span key={index} className="markdown-code-line">
-        {number && renderSyntaxNode({ node: number, stylesheet, useInlineStyles, key: "number" })}
+        {number && (
+          <span
+            className="markdown-code-line-number"
+            data-line-number={index + 1}
+            aria-hidden="true"
+            style={number.properties?.style}
+          />
+        )}
         {renderSyntaxNode({ node: text, stylesheet, useInlineStyles, key: "text" })}
       </span>
     );
   });
+}
+
+/** Lines per piece of a streaming fence. */
+const STREAM_CHUNK_LINES = 64;
+
+/** A finished piece of a streaming fence: same text, so React leaves it alone. */
+const FrozenCodeChunk = memo(function FrozenCodeChunk({ text }: { text: string }) {
+  return <span className="markdown-code-stream-chunk is-frozen">{text}</span>;
+});
+
+/**
+ * A streaming fence's text in pieces of STREAM_CHUNK_LINES lines. Each chunk
+ * only the last piece changes: React rewrites one short text node instead of
+ * the whole fence, and the finished pieces, laid out on their own
+ * (`content-visibility`, app/globals.css), are skipped while off screen.
+ */
+function StreamingCodeChunks({ code }: { code: string }) {
+  const pieces: string[] = [];
+  let start = 0;
+  let lines = 0;
+  for (let index = code.indexOf("\n"); index !== -1; index = code.indexOf("\n", index + 1)) {
+    lines += 1;
+    if (lines === STREAM_CHUNK_LINES) {
+      // The newline between pieces is the block break itself: kept in the
+      // text, a copied selection would get a blank line at every piece.
+      pieces.push(code.slice(start, index));
+      start = index + 1;
+      lines = 0;
+    }
+  }
+  const tail = code.slice(start);
+  return (
+    <>
+      {pieces.map((text, index) => <FrozenCodeChunk key={index} text={text} />)}
+      <span className="markdown-code-stream-chunk">{tail}</span>
+    </>
+  );
 }
 
 /**
@@ -362,7 +409,7 @@ function renderCodeLines({ rows, stylesheet, useInlineStyles }: CodeLinesProps) 
  * monospace text — highlighting a growing block re-tokenizes all of it on
  * every chunk, which is the single most expensive part of streamed rendering.
  * A finished block past this task's highlight budget (lib/highlight-queue.ts),
- * or mounted before the Prism languages have loaded (lib/prism-languages.ts),
+ * or mounted before its Prism language has loaded (lib/prism-languages.ts),
  * renders through the same highlighter as `text` (same lines, numbers and
  * box, no tokens) until an idle slice lets it take its language.
  */
@@ -370,27 +417,29 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
-  // Loading starts with the first block, streaming or not, so a streamed
-  // reply usually finds the languages ready when it ends.
-  const languagesReady = usePrismLanguages();
+  // The block's language loads as it mounts, streaming or not, so a streamed
+  // reply usually finds it ready when it ends.
+  const languageReady = usePrismLanguage(lang);
   const [highlighted, setHighlighted] = useState(
-    () => !isStreaming && prismLanguagesLoaded() && takeHighlightBudget(code.length),
+    () => !isStreaming && prismLanguageReady(lang) && takeHighlightBudget(code.length),
   );
 
   useEffect(() => {
-    if (isStreaming || highlighted || !languagesReady) return;
+    if (isStreaming || highlighted || !languageReady) return;
     return waitForHighlight(() => setHighlighted(true));
-  }, [isStreaming, highlighted, languagesReady]);
+  }, [isStreaming, highlighted, languageReady]);
 
   const copy = () => {
+    // A refused copy is silent: no "Copied", and the rejection is handled
+    // so it never surfaces as an unhandled one (lib/clipboard.ts).
     copyText(code).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }, () => {});
   };
 
   return (
-    <div className="markdown-code-block">
+    <div className="markdown-code-block" dir="ltr">
       <div className="markdown-code-header">
         <span className="markdown-code-lang">{lang || "text"}</span>
         <div className="markdown-code-actions">
@@ -415,7 +464,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, headerAction, isS
             backgroundColor: "color-mix(in srgb, var(--bg) 92%, var(--bg-panel))",
           }}
         >
-          <code style={{ fontFamily: "var(--font-mono)" }}>{code}</code>
+          <code style={{ fontFamily: "var(--font-mono)" }}><StreamingCodeChunks code={code} /></code>
         </pre>
       ) : (
         <SyntaxHighlighter

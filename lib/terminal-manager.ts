@@ -49,18 +49,22 @@ function registry(): Map<string, TerminalRecord> {
   return globalThis.__piWebTerminals;
 }
 
-function shellEnvironment(): Record<string, string> {
+/** A new terminal's environment: the server's own, without the web login password, as a UTF-8 color terminal. */
+export function shellEnvironment(
+  processEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(processEnv)) {
     // The browser login password guards this server, not the shells it starts.
-    const comparableKey = process.platform === "win32" ? key.toUpperCase() : key;
+    const comparableKey = platform === "win32" ? key.toUpperCase() : key;
     if (value !== undefined && comparableKey !== "PI_WEB_PASSWORD") env[key] = value;
   }
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
   // Windows shells (Git Bash / MSYS2, cmd, PowerShell) otherwise inherit the
   // system ANSI codepage (e.g. GBK on zh-CN) and mangle non-ASCII filenames.
-  if (!process.env.LANG && !process.env.LC_ALL && !process.env.LC_CTYPE) env.LANG = "C.UTF-8";
+  if (!processEnv.LANG && !processEnv.LC_ALL && !processEnv.LC_CTYPE) env.LANG = "C.UTF-8";
   return env;
 }
 
@@ -68,12 +72,16 @@ function shellEnvironment(): Record<string, string> {
  * A new terminal's shell. Windows: PowerShell as pi's `powershell` tool resolves it (PowerShell 7,
  * then Windows PowerShell; `where` keeps a Store install's WindowsApps alias), else ComSpec / cmd.
  */
-function terminalShell(): { file: string; args: string[] } {
-  if (process.platform !== "win32") return { file: process.env.SHELL || "/bin/sh", args: ["-l"] };
+export function terminalShell(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  powerShell: () => { shell: string } = getPowerShellConfig,
+): { file: string; args: string[] } {
+  if (platform !== "win32") return { file: env.SHELL || "/bin/sh", args: ["-l"] };
   try {
-    return { file: getPowerShellConfig().shell, args: [] };
+    return { file: powerShell().shell, args: [] };
   } catch {
-    return { file: process.env.ComSpec ?? "cmd.exe", args: [] };
+    return { file: env.ComSpec ?? "cmd.exe", args: [] };
   }
 }
 
@@ -235,9 +243,15 @@ export function killTerminal(id: string, force = false): boolean {
   record.cleanupAt = null;
   registry().delete(id);
   if (!record.exited) {
-    record.pty.kill(force ? "SIGKILL" : undefined);
+    // node-pty on Windows throws for any signal, possibly later in a deferred
+    // callback, and its plain kill() already ends the console's processes.
+    if (process.platform === "win32") {
+      record.pty.kill();
+    } else {
+      record.pty.kill(force ? "SIGKILL" : undefined);
+    }
     // A shell may trap SIGHUP; explicit close and lease expiry must still finish.
-    if (!force) {
+    if (!force && process.platform !== "win32") {
       record.cleanupTimer = setTimeout(() => {
         if (!record.exited) record.pty.kill("SIGKILL");
       }, 2000);

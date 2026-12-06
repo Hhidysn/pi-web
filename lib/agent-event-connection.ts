@@ -1,4 +1,4 @@
-import type { AgentEventLike } from "./agent-event-wire";
+import type { AgentWireEvent } from "./agent-events";
 import type { DebugEventConnectionSnapshot, DebugStreamCloseReason } from "./debug-types";
 
 export interface AgentEventSourceLike {
@@ -45,7 +45,7 @@ type FailReason = NonNullable<DebugEventConnectionSnapshot["lastError"]>["reason
 
 export interface AgentEventConnectionOptions {
   createSource(sessionId: string): AgentEventSourceLike;
-  onEvent(event: AgentEventLike): void;
+  onEvent(event: AgentWireEvent): void;
   shouldMaintain(sessionId: string): boolean;
   readinessTimeoutMs: number;
   reconnectDelayMs: number;
@@ -64,6 +64,7 @@ export class AgentEventConnection {
   private current: Connection | null = null;
   private retry: { sessionId: string; timer: ReturnType<typeof setTimeout>; dueAt: number } | null = null;
   private retryGeneration = 0;
+  private endedSessionId: string | null = null;
   // Bookkeeping for snapshot() only: nothing here decides what the connection does.
   private opens = 0;
   private retries = 0;
@@ -107,7 +108,7 @@ export class AgentEventConnection {
   }
 
   maintain(sessionId: string): void {
-    if (!this.options.shouldMaintain(sessionId)) return;
+    if (this.endedSessionId === sessionId || !this.options.shouldMaintain(sessionId)) return;
     const retryGeneration = this.retryGeneration;
     void this.ensureConnected(sessionId).catch((error) => {
       if (retryGeneration !== this.retryGeneration) return;
@@ -121,6 +122,7 @@ export class AgentEventConnection {
   }
 
   async ensureConnected(sessionId: string): Promise<void> {
+    if (this.endedSessionId === sessionId) throw new AgentEventConnectionError("closed");
     while (true) {
       let connection = this.current;
       if (!connection || connection.sessionId !== sessionId) {
@@ -204,13 +206,20 @@ export class AgentEventConnection {
     source.onmessage = (message) => {
       if (this.current !== connection) return;
       connection.lastSeenAt = Date.now();
-      let event: AgentEventLike;
+      let event: AgentWireEvent;
       try {
-        event = JSON.parse(message.data) as AgentEventLike;
+        // The server writes nothing but `AgentWireEvent`s (agent-event-stream.ts's `encode`).
+        event = JSON.parse(message.data) as AgentWireEvent;
       } catch {
         return;
       }
 
+      if (event.type === "session_ended" && event.sessionId === sessionId) {
+        this.endedSessionId = sessionId;
+        this.close();
+        this.options.onEvent(event);
+        return;
+      }
       if (event.type === "heartbeat") {
         connection.lastHeartbeatAt = connection.lastSeenAt;
         return;
