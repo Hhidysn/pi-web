@@ -40,6 +40,30 @@ export interface NestedSubagentSessionFile {
   runId: string;
 }
 
+/**
+ * A scan of one project directory walks `<parent>/<run>/run-<n>` for every
+ * parent session dir: with thousands of accumulated runs (pi-subagents never
+ * prunes them) that is several seconds of syscalls, serialized on the event
+ * loop for every session listing. The structure changes only when a run starts
+ * or a retry attempt appears, so a short-lived cache keyed by project path is
+ * enough: a new run may take this long to reach the sidebar, which the list's
+ * own versioning already tolerates. Concurrent scans of the same directory
+ * share one in-flight walk.
+ */
+const SCAN_CACHE_TTL_MS = 5_000;
+
+interface ScanCacheEntry {
+  at: number;
+  files: NestedSubagentSessionFile[];
+}
+
+function scanCaches(): { entries: Map<string, ScanCacheEntry>; inflight: Map<string, Promise<NestedSubagentSessionFile[]>> } {
+  const key = "__piWebNestedScanCache";
+  const globalRef = globalThis as unknown as Record<string, { entries: Map<string, ScanCacheEntry>; inflight: Map<string, Promise<NestedSubagentSessionFile[]>> } | undefined>;
+  if (!globalRef[key]) globalRef[key] = { entries: new Map(), inflight: new Map() };
+  return globalRef[key]!;
+}
+
 /** What a session row shows for one nested run, under `relation.kind = "subagent"`. */
 export interface NestedSubagentRelation {
   kind: "subagent";
@@ -75,6 +99,24 @@ async function isFile(filePath: string): Promise<boolean> {
  * does for the ordinary scan.
  */
 export async function nestedSubagentSessionFiles(projectPath: string): Promise<NestedSubagentSessionFile[]> {
+  const caches = scanCaches();
+  const cached = caches.entries.get(projectPath);
+  if (cached && Date.now() - cached.at < SCAN_CACHE_TTL_MS) return cached.files;
+  const running = caches.inflight.get(projectPath);
+  if (running) return running;
+  const scan = scanNestedSubagentSessionFiles(projectPath).then((files) => {
+    caches.entries.set(projectPath, { at: Date.now(), files });
+    caches.inflight.delete(projectPath);
+    return files;
+  }, (error) => {
+    caches.inflight.delete(projectPath);
+    throw error;
+  });
+  caches.inflight.set(projectPath, scan);
+  return scan;
+}
+
+async function scanNestedSubagentSessionFiles(projectPath: string): Promise<NestedSubagentSessionFile[]> {
   let entries: Dirent[];
   try {
     entries = await readdir(projectPath, { withFileTypes: true });
