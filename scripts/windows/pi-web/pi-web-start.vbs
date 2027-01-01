@@ -6,7 +6,7 @@
 ' ============================================================
 Option Explicit
 
-Dim sh, fso, base, cmdline, logfile, rc, msg, f, txt
+Dim sh, fso, base, state, cmdline, logfile, rc, msg, f, txt
 
 Set sh  = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
