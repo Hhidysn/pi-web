@@ -4,6 +4,7 @@ import type { SubagentProfile } from "./subagents";
 
 export interface SubagentProfilesResponse {
   profiles: SubagentProfile[];
+  projectResourcesLoaded: boolean;
 }
 
 export interface SubagentSettingsResponse {
@@ -13,6 +14,7 @@ export interface SubagentSettingsResponse {
 
 export interface HttpProxySettingsResponse {
   enabled: boolean;
+  /** The address without credentials; while off, the one switching on brings back. */
   displayAddress: string | null;
   sources: { http: string; https: string };
 }
@@ -119,6 +121,8 @@ export interface SkillContentResponse {
 export interface SkillToggleResult {
   filePath: string;
   error?: string;
+  /** `read_only`: the file the skill loads from could not be written. */
+  code?: "read_only";
 }
 
 export interface ProjectTrustStatus {
@@ -126,7 +130,9 @@ export interface ProjectTrustStatus {
   trusted: boolean;
   /**
    * The nearest decision `trust.json` records for this folder or an ancestor,
-   * null when there is none. Read for a folder that requires no trust too, so
+   * null when there is none; true without a `decisionPath` when pi's
+   * `defaultProjectTrust: "always"` answers for a folder that requires trust.
+   * Read for a folder that requires no trust too, so
    * a fresh folder (no decision anywhere) can be told from one inside a
    * trusted or untrusted tree.
    */

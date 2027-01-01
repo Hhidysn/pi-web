@@ -9,6 +9,8 @@
 // entries come from a SessionManager, never a running wrapper.
 
 import type { SessionEntry } from "@/lib/types";
+import { skillExpansionToCommand } from "./slash-display";
+import { shortenText } from "./text-cut";
 
 export interface SessionMarkdownResult {
   /** The transcript: the beginning, the omitted note when cut, the recent end. */
@@ -67,20 +69,22 @@ function textOf(block: ContentBlock): string | null {
   return block.type === "text" && typeof block.text === "string" ? block.text : null;
 }
 
-/** A user message's text, with images named (their bytes never enter the quote). */
+/** A user message's text, with images named (their bytes never enter the quote) and a skill as
+ *  the `/skill:` command that was typed, without the skill's own text. */
 function userText(content: MessageContent): string {
-  if (typeof content === "string") return content.trim();
+  if (typeof content === "string") return (skillExpansionToCommand(content) ?? content).trim();
   const blocks = contentBlocks(content);
   const parts: string[] = [];
   for (const block of blocks) {
     const text = textOf(block);
-    if (text) parts.push(text);
+    if (text) parts.push(skillExpansionToCommand(text) ?? text);
   }
   if (blocks.some((block) => block.type === "image")) parts.push("[image]");
   return parts.join("\n").trim();
 }
 
 function assistantText(content: MessageContent): string {
+  if (typeof content === "string") return content.trim();
   return contentBlocks(content)
     .map(textOf)
     .filter((part): part is string => !!part)
@@ -135,7 +139,7 @@ function cutToFit(rendered: string[], indexes: number[], room: number): void {
   const shortestFirst = [...indexes].sort((a, b) => rendered[a].length - rendered[b].length);
   shortestFirst.forEach((index, position) => {
     const share = Math.max(1, Math.floor(room / (shortestFirst.length - position)));
-    if (rendered[index].length > share) rendered[index] = `${rendered[index].slice(0, share - 1)}…`;
+    rendered[index] = shortenText(rendered[index], share);
     room -= rendered[index].length;
   });
 }
@@ -150,9 +154,8 @@ export function sessionToMarkdown(
   const messages = quotedMessages(newestChain(entries, leafId));
   if (!messages.length) return { markdown: "", messageCount: 0, omittedMessages: 0 };
   const rendered = messages.map((message) => {
-    const line = `${message.label} ${message.text}`;
     // One message may not outgrow the whole quote.
-    return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+    return shortenText(`${message.label} ${message.text}`, maxChars);
   });
   // The beginning, the note where the quote was cut, the recent end.
   const result = (head: number[], tail: number[]): SessionMarkdownResult => {

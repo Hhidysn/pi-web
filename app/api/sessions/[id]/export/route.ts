@@ -1,98 +1,44 @@
 import { randomUUID } from "crypto";
-import { execFile } from "child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { once } from "events";
+import { mkdtempSync, rmSync, statSync } from "fs";
+import { readFile } from "fs/promises";
 import { tmpdir } from "os";
-import { basename, dirname, join } from "path";
-import { promisify } from "util";
-import { fileURLToPath, pathToFileURL } from "url";
+import { basename, join } from "path";
+import { pathToFileURL } from "url";
+import { Worker } from "worker_threads";
 import { NextResponse } from "next/server";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { resolveSessionPath } from "@/lib/session-reader";
 import { contentDisposition } from "@/lib/content-disposition";
 
-const execFileAsync = promisify(execFile);
-
 export const runtime = "nodejs";
-
-type PiCodingAgentModule = {
-  getPackageDir: () => string;
-};
 
 type ExportHtmlModule = {
   exportFromFile: (inputPath: string, outputPath: string) => Promise<string>;
 };
 
-async function getPiPackageDir(): Promise<string | null> {
-  try {
-    const { getPackageDir } = (await import("@earendil-works/pi-coding-agent")) as PiCodingAgentModule;
-    return getPackageDir();
-  } catch {
-    return null;
-  }
-}
+/** Loading the exporter into a worker takes longer than exporting a session smaller than this. */
+const WORKER_MIN_BYTES = 1024 * 1024;
+const EXPORT_WORKER = `
+const { exporterUrl, filePath, outputPath } = require("node:worker_threads").workerData;
+import(exporterUrl).then(({ exportFromFile }) => exportFromFile(filePath, outputPath));
+`;
 
-async function getPiCliPath(): Promise<string | null> {
-  const candidates = new Set<string>();
-  const packageDir = await getPiPackageDir();
-
-  if (packageDir) {
-    candidates.add(join(packageDir, "dist", "cli.js"));
-  }
-
-  try {
-    const resolver = (import.meta as ImportMeta & {
-      resolve?: (specifier: string) => string | Promise<string>;
-    }).resolve;
-    if (typeof resolver === "function") {
-      const indexUrl = await resolver("@earendil-works/pi-coding-agent");
-      candidates.add(join(dirname(fileURLToPath(indexUrl)), "cli.js"));
-    }
-  } catch {
-    // Next.js production bundles can strip import.meta.resolve.
-  }
-
-  candidates.add(
-    join(
-      process.cwd(),
-      "node_modules",
-      "@earendil-works",
-      "pi-coding-agent",
-      "dist",
-      "cli.js"
-    )
-  );
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
+// What `pi --export` runs. Starting the CLI for it loads all of pi first, which
+// takes seconds on some machines. The export itself never pauses, for seconds on
+// a long session, so such a one gets a thread of its own: on the server's, every
+// other request and running reply would wait for it.
 async function exportSession(filePath: string, outputPath: string): Promise<void> {
-  const cliPath = await getPiCliPath();
-  if (cliPath) {
-    await execFileAsync(process.execPath, [cliPath, "--export", filePath, outputPath], {
-      cwd: process.cwd(),
-      timeout: 30_000,
-      env: {
-        ...process.env,
-        PI_OFFLINE: "1",
-        PI_SKIP_VERSION_CHECK: "1",
-      },
-      maxBuffer: 1024 * 1024,
-    });
+  const exporterUrl = pathToFileURL(join(getPackageDir(), "dist", "core", "export-html", "index.js")).href;
+  if (statSync(filePath).size < WORKER_MIN_BYTES) {
+    // A runtime file URL: keep the import native for Node instead of bundling.
+    const { exportFromFile } = (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ exporterUrl)) as ExportHtmlModule;
+    await exportFromFile(filePath, outputPath);
     return;
   }
-
-  const packageDir = await getPiPackageDir();
-  if (!packageDir) throw new Error("pi CLI not found");
-
-  const exporterUrl = pathToFileURL(join(packageDir, "dist", "core", "export-html", "index.js")).href;
-  // The specifier is a runtime file URL, so webpack cannot analyze it and warns
-  // "Critical dependency: the request of a dependency is an expression" (a
-  // static context module that could never match). The target always exists on
-  // disk at run time, so keep this import native for Node instead of bundling.
-  const { exportFromFile } = (await import(/* webpackIgnore: true */ exporterUrl)) as ExportHtmlModule;
-  await exportFromFile(filePath, outputPath);
+  const worker = new Worker(EXPORT_WORKER, { eval: true, workerData: { exporterUrl, filePath, outputPath } });
+  // Rejects with what the exporter throws.
+  await once(worker, "exit");
 }
 
 export async function GET(
@@ -119,7 +65,7 @@ export async function GET(
     try {
       await exportSession(filePath, outputPath);
 
-      const html = readFileSync(outputPath, "utf8");
+      const html = await readFile(outputPath);
       return new Response(html, {
         headers: {
           "Content-Type": "text/html; charset=utf-8",

@@ -3,6 +3,7 @@
 import { useCallback, type RefObject } from "react";
 import { subscribeChatAppearance } from "@/hooks/useChatAppearance";
 import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
+import { scrollParent } from "@/lib/scroll-parent";
 
 /** Inside this band past the scroll container's edges (a share of its height) a row is laid out. */
 const NEAR_MARGIN = "100% 0px";
@@ -15,14 +16,6 @@ const NEAR_MARGIN = "100% 0px";
 const FAR_MARGIN = "125% 0px";
 /** A width change re-measures the skipped rows once it has settled. */
 const RESIZE_SETTLE_MS = 200;
-
-function scrollParent(element: HTMLElement): HTMLElement | null {
-  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-    const overflow = getComputedStyle(parent).overflowY;
-    if (overflow === "auto" || overflow === "scroll") return parent;
-  }
-  return null;
-}
 
 function contentBlockSize(element: HTMLElement): number {
   const style = getComputedStyle(element);
@@ -48,7 +41,6 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
   const scroller = scrollParent(rows);
   if (!scroller || typeof IntersectionObserver === "undefined" || typeof ResizeObserver === "undefined" || !CSS.supports?.("content-visibility", "auto")) return null;
 
-  const inside = new Set<Element>();
   const skipped = new Set<HTMLElement>();
   const stale = new Set<HTMLElement>();
   const unskip = (row: HTMLElement) => {
@@ -64,6 +56,8 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
       row.style.containIntrinsicBlockSize = `${sizes[index]}px`;
       row.style.contentVisibility = "auto";
       skipped.add(row);
+      far.unobserve(row);
+      near.observe(row);
     });
   };
 
@@ -76,8 +70,7 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
     for (const entry of entries) {
       const row = entry.target as HTMLElement;
       settled.unobserve(row);
-      if (!stale.delete(row)) continue;
-      if (row.parentElement === rows && !inside.has(row)) ready.push(row);
+      if (stale.delete(row) && row.parentElement === rows) ready.push(row);
     }
     if (ready.length > 0) skip(ready);
   });
@@ -93,17 +86,20 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
     if (stale.delete(row)) settled.unobserve(row);
   };
 
-  // Each observer decides one way only, so the order their callbacks run in does not matter.
+  // Each observer decides one way only, and each row is watched by the one that
+  // can still decide something about it: a laid-out row by `far`, a skipped one
+  // by `near`. Every observed row costs the browser on every frame, so one
+  // observer per row and not two. A row that is skipped or laid out changes
+  // hands, and the new observer's first report decides again from where the row
+  // is by then.
   const near = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const row = entry.target as HTMLElement;
-      if (!entry.isIntersecting) {
-        inside.delete(row);
-        continue;
-      }
-      inside.add(row);
+      if (!entry.isIntersecting || !(skipped.has(row) || stale.has(row))) continue;
       settle(row);
       if (skipped.has(row)) unskip(row);
+      near.unobserve(row);
+      far.observe(row);
     }
   }, { root: scroller, rootMargin: NEAR_MARGIN });
   const far = new IntersectionObserver((entries) => {
@@ -111,7 +107,6 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
     for (const entry of entries) {
       const row = entry.target as HTMLElement;
       if (entry.isIntersecting || skipped.has(row) || row.parentElement !== rows) continue;
-      settle(row);
       leaving.push(row);
     }
     if (leaving.length > 0) skip(leaving);
@@ -119,14 +114,14 @@ export function skipOffscreenRows(rows: HTMLElement): (() => void) | null {
 
   const adopt = (node: Node) => {
     if (!(node instanceof HTMLElement) || node.parentElement !== rows) return;
-    near.observe(node);
+    // A row moved among the others is removed and added: it stays with the observer it has.
+    if (skipped.has(node) || stale.has(node)) return;
     far.observe(node);
   };
   const forget = (node: Node) => {
     if (!(node instanceof HTMLElement) || node.parentElement === rows) return;
     near.unobserve(node);
     far.unobserve(node);
-    inside.delete(node);
     settle(node);
     if (skipped.has(node)) unskip(node);
   };

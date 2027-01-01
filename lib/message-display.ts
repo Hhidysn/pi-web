@@ -73,9 +73,47 @@ export function isHiddenCustomMessage(message: { role?: AgentMessage["role"]; di
   return message.role === "custom" && !message.display;
 }
 
+/**
+ * A user message with no text and no image, which pi's TUI draws nothing for.
+ * An extension sends one to start a run with no words of the user's: pi-context-view's
+ * `/context` probe, aborted before it reaches the model (#2222).
+ */
+export function isBlankUserMessage(message: { role?: AgentMessage["role"]; content?: unknown }): boolean {
+  const { content } = message;
+  if (message.role !== "user") return false;
+  if (typeof content === "string") return content.trim() === "";
+  return Array.isArray(content)
+    && content.every((block) => block?.type === "text" && String(block.text ?? "").trim() === "");
+}
+
+/** A message the chat renders nothing for, though it may open a turn. */
+export function isHiddenMessage(message: TurnAnchorMessage): boolean {
+  return isHiddenCustomMessage(message) || isBlankUserMessage(message);
+}
+
+/** A reply that ended normally with nothing in it: the chat, like pi's TUI, shows no line for it. */
+export function isEmptyReply({ role, content, stopReason }: TurnAnchorMessage): boolean {
+  return role === "assistant" && stopReason === "stop" && Array.isArray(content) && content.length === 0;
+}
+
+/**
+ * Which of `messages` are a blank user message and the empty reply right after
+ * it: a run that said nothing on either side. The chat leaves both out, so they
+ * take no turn, no minimap row and no turn number. A blank message the model did
+ * answer stays: it opens the answer's turn, hidden.
+ */
+export function getBlankExchanges(messages: readonly TurnAnchorMessage[]): boolean[] {
+  const blank = messages.map(() => false);
+  for (let idx = 1; idx < messages.length; idx++) {
+    if (isEmptyReply(messages[idx]) && isBlankUserMessage(messages[idx - 1])) blank[idx - 1] = blank[idx] = true;
+  }
+  return blank;
+}
+
 /** The fields turn grouping reads; `stopReason` only on assistant replies. */
 export interface TurnAnchorMessage {
   role?: AgentMessage["role"];
+  content?: unknown;
   customType?: string;
   display?: boolean;
   stopReason?: string;
@@ -161,12 +199,11 @@ export function getTurnAnchors(
 }
 
 /**
- * Whether the chat gives the message a scroll ref, which the minimap reads in
- * the same order: assistant replies and the anchors that show. A hidden anchor
- * renders nothing.
+ * Whether the message has a row of its own, one the minimap can scroll to:
+ * assistant replies and the anchors that show. A hidden anchor renders nothing.
  */
 export function hasTurnRef(message: TurnAnchorMessage, isAnchor: boolean): boolean {
-  return message.role === "assistant" || (isAnchor && !isHiddenCustomMessage(message));
+  return message.role === "assistant" || (isAnchor && !isHiddenMessage(message));
 }
 
 export function isEmptyThinkingBlock(block: AssistantContentBlock, options: DisplayOptions = {}): block is ThinkingContent {
@@ -219,6 +256,20 @@ export function hasAssistantAnswer(message: AssistantMessage): boolean {
     if (block.type === "text") return block.text.trim().length > 0;
     return block.type === "image" || block.type === "toolCall";
   });
+}
+
+/**
+ * Whether the window still had room when the reply ended, so the output limit it hit
+ * was the model's own and compacting would not move it. pi lowers the limit only when
+ * the input, a margin (15% of it, at least 4,096 tokens) and the model's limit do not
+ * fit: such a reply ends past 85% of the window, or 4,096 tokens short of a small one.
+ * The thresholds leave some slack, as pi estimates the input. False while unknown.
+ */
+export function endedWithContextRoom(message: AssistantMessage, contextWindow: number | undefined): boolean {
+  const { usage } = message;
+  if (!usage || !contextWindow) return false;
+  const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+  return tokens > 0 && contextWindow - tokens > Math.max(8_192, contextWindow * 0.2);
 }
 
 function isFinalAnswerBlock(block: AssistantContentBlock): boolean {

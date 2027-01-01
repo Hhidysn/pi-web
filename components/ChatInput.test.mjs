@@ -11,10 +11,11 @@ const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { ChatInput, ModelErrorBanner, ModelScopeWarningBanner, RUN_END_CLICK_GUARD_MS, filterModelOptions, isRunEndStrayClick, modelSupportsImageInput, stacksComposerLayout } = await jiti.import("./ChatInput.tsx");
 const { autoGrowTextarea, scrollTextareaCaretIntoView, replaceLinksWithMarkdown, replaceTextareaRange } = await jiti.import("../lib/composer-textarea.ts");
-const { attachPickedFiles, canRestoreUserMessage, getUserMessageText, getUserMessageDraftImages, readImageFile } = await jiti.import("../lib/composer-images.ts");
-const { canRunBuiltinSlashCommandWhileStreaming, isExactSlashCommand, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter } = await jiti.import("../lib/composer-slash-commands.ts");
-const { cycleListIndex, getUpwardMenuMaxHeight } = await jiti.import("../lib/composer-menus.ts");
+const { attachPickedFiles, canRestoreUserMessage, getUserMessageText, getUserMessageDraftImages, readImageFile, readImageFiles } = await jiti.import("../lib/composer-images.ts");
+const { BUILTIN_SLASH_COMMANDS, canRunBuiltinSlashCommandWhileStreaming, isExactSlashCommand, offersBuiltinSlashCommandWhileStreaming, submitsSlashCommandOnEnter } = await jiti.import("../lib/composer-slash-commands.ts");
+const { cycleListIndex, getUpwardMenuMaxHeight, showCompletionMenu } = await jiti.import("../lib/composer-menus.ts");
 const { composerKeyAction } = await jiti.import("../lib/composer-keys.ts");
+const { effectiveEnterSendMode } = await jiti.import("../hooks/useEnterSendMode.ts");
 const { pasteIntoComposer } = await jiti.import("../lib/composer-paste.ts");
 const { canClearBuiltinCommandInput, queueDraft, runLockedBuiltinCommand, sendDraft } = await jiti.import("../lib/composer-send.ts");
 const { ModelSelector, chooseModelOption } = await jiti.import("./ModelSelector.tsx");
@@ -56,6 +57,78 @@ test("preserves pasted HTML links as Markdown without changing plain text layout
   assert.equal(replaceLinksWithMarkdown("plain text", [link("missing", "https://example.com")]), null);
 });
 
+test("a pasted link whose text is its address stays as it is", () => {
+  const link = (label, href, occurrence = 0) => ({ label, href, occurrence });
+  // null leaves the paste to the browser.
+  assert.equal(replaceLinksWithMarkdown("See https://example.com", [link("https://example.com", "https://example.com/")]), null);
+  assert.equal(replaceLinksWithMarkdown("me@example.com", [link("me@example.com", "mailto:me@example.com")]), null);
+  assert.equal(
+    replaceLinksWithMarkdown("https://example.com/a and the docs", [link("https://example.com/a", "https://example.com/a"), link("docs", "https://example.com/docs")]),
+    "https://example.com/a and the [docs](https://example.com/docs)",
+  );
+  // Text that names another address than the link's keeps both.
+  assert.equal(
+    replaceLinksWithMarkdown("https://example.com/a", [link("https://example.com/a", "https://example.com/b")]),
+    "[https://example.com/a](https://example.com/b)",
+  );
+});
+
+test("pasted non-image files take the chat attach path, images stay prompt images", () => {
+  const img = { name: "shot.png", type: "image/png" };
+  const pdf = { name: "doc.pdf", type: "application/pdf" };
+  const txt = { name: "notes.txt", type: "text/plain" };
+  const item = (file) => (typeof file.getAsFile === "function" ? file : { kind: "file", type: file.type, getAsFile: () => file });
+
+  function paste(files, { compact = false, withAttach = true } = {}) {
+    const images = [];
+    const attached = [];
+    const nativeEvent = { defaultPrevented: false };
+    pasteIntoComposer({
+      clipboardData: { items: files.map((file) => item(file)), getData: () => "" },
+      currentTarget: { selectionStart: 0, selectionEnd: 0, isConnected: true },
+      nativeEvent,
+      preventDefault() { nativeEvent.defaultPrevented = true; },
+    }, {
+      compact,
+      processImageFiles: (list) => images.push(...list),
+      ...(withAttach ? { onAttachFiles: (list) => attached.push(...list) } : {}),
+      pendingPasteRef: { current: null },
+      valueRef: { current: "" }, setValue() {}, setHistoryMenuOpen() {}, updateAtQuery() {}, updateHashQuery() {},
+    });
+    return { images, attached, prevented: nativeEvent.defaultPrevented };
+  }
+
+  // One upload path for paste, attach button and chat drop; the clipboard's empty text is not pasted.
+  assert.deepEqual(paste([pdf]), { images: [], attached: [pdf], prevented: true });
+  // Images keep going straight to prompt attachments, even when a chat attach handler exists.
+  assert.deepEqual(paste([img]), { images: [img], attached: [], prevented: true });
+  assert.deepEqual(paste([img, pdf, txt]), { images: [img], attached: [pdf, txt], prevented: true });
+  // Without an attach handler (quote composer or a bare ChatInput) non-image files stay ignored.
+  assert.deepEqual(paste([pdf], { withAttach: false }), { images: [], attached: [], prevented: false });
+  assert.deepEqual(paste([img, pdf], { compact: true }), { images: [], attached: [], prevented: false });
+  // A file item the browser refuses to expose has no effect.
+  const nullFile = { kind: "file", type: "application/pdf", getAsFile: () => null };
+  assert.deepEqual(paste([nullFile]), { images: [], attached: [], prevented: false });
+});
+
+test("an image that cannot be read is named, and the others keep their order", async (t) => {
+  const readers = [];
+  t.after(replaceGlobals({ FileReader: class {
+    readAsDataURL() { readers.push(this); }
+  } }));
+  const files = ["a.png", "b.png", "c.png"].map((name) => ({ name, type: "image/png" }));
+  const batch = readImageFiles(files);
+  readers[2].result = "data:image/png;base64,Yw==";
+  readers[2].onload();
+  readers[1].onerror(new Error("gone"));
+  readers[0].result = "data:image/png;base64,YQ==";
+  readers[0].onload();
+  assert.deepEqual(await batch, {
+    images: [{ file: files[0], data: "YQ==", mimeType: "image/png" }, { file: files[2], data: "Yw==", mimeType: "image/png" }],
+    failed: ["b.png"],
+  });
+});
+
 test("a phone stacks the streaming buttons under the draft instead of beside it", () => {
   // Two buttons in the draft's row leave the placeholder about 150px on a 360px
   // phone. Only a streaming run has those buttons; idle keeps the icon-only send
@@ -69,13 +142,28 @@ test("a phone stacks the streaming buttons under the draft instead of beside it"
   assert.equal(stacksComposerLayout(true, true, false), true);
 });
 
+test("a desktop run keeps Stop in the controls row, never beside Steer and Follow-up", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {}, onSteer() {}, onFollowUp() {}, isStreaming: true,
+    })),
+  );
+  const [composerRow, controls] = html.split('class="chat-input-controls"');
+  assert.doesNotMatch(composerRow, /title="Stop agent"/);
+  assert.match(controls, /title="Stop agent"/);
+  assert.match(composerRow, /<span class="chat-composer-run-label">Steer<\/span>/);
+});
+
 // composerKeyAction's state from the composer's own names (the cases below were written
-// against them), with a streaming, idle-menu composer as the default.
+// against them), with a streaming, idle-menu composer as the default. `enterSendMode` is
+// the Send key stored on this browser ("unset": none), turned into the shortcut in effect
+// as useEnterSendMode does.
 function keyState(overrides) {
   const old = {
     now: 1000, lastCompositionEndAtRef: { current: 0 },
-    isMobile: false, isStreaming: true, enterSendMode: "enter", extensionUiOpen: false, extensionUiWaiting: false,
+    isMobile: false, isStreaming: true, enterSendMode: "unset", extensionUiOpen: false, extensionUiWaiting: false,
     onSteer() {}, onFollowUp() {}, onAbort: undefined,
+    onScrollTranscript() {}, draftScrolls: false,
     historyMenuOpen: false, inputHistory: ["previous"], historyActiveIndex: 0,
     slashMenuOpen: false, slashQuery: null, displayedSlashCommands: [{}], slashActiveIndex: 0,
     argumentCompletions: [], argumentCompletionIndex: 0,
@@ -87,9 +175,10 @@ function keyState(overrides) {
   return {
     now: old.now,
     lastCompositionEndAt: old.lastCompositionEndAtRef.current,
-    isMobile: old.isMobile, enterSendMode: old.enterSendMode, isStreaming: old.isStreaming,
+    isMobile: old.isMobile, enterSendMode: effectiveEnterSendMode(old.enterSendMode, old.isMobile), isStreaming: old.isStreaming,
     extensionUiOpen: old.extensionUiOpen, extensionUiWaiting: old.extensionUiWaiting,
     canSteer: Boolean(old.onSteer), canFollowUp: Boolean(old.onFollowUp), canAbort: Boolean(old.onAbort),
+    canScrollTranscript: Boolean(old.onScrollTranscript), draftScrolls: () => old.draftScrolls,
     argumentCompletionOwnsEscape: () => false,
     argumentCompletions: { open: true, index: old.argumentCompletionIndex, items: old.argumentCompletions },
     history: { open: old.historyMenuOpen, index: old.historyActiveIndex, items: old.inputHistory },
@@ -146,7 +235,20 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     ["Ctrl+Enter mode: Enter picks from history", {}, { enterSendMode: "ctrlEnter", historyMenuOpen: true }, "history"],
     ["Ctrl+Enter mode: Enter completes an exact slash command instead of sending it", {}, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "slash"],
     ["Ctrl+Enter mode: Ctrl+Enter sends an exact slash command", { ctrlKey: true }, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
-    ["mobile ignores Ctrl+Enter mode for plain Enter", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    ["mobile without a choice: Enter inserts a newline", {}, { isMobile: true }, "native"],
+    ["mobile without a choice: Enter leaves the file menu to the newline", {}, { isMobile: true, atMenuOpen: true, atQuery: {} }, "native"],
+    ["mobile without a choice: Ctrl+Enter picks a file", { ctrlKey: true }, { isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Ctrl+Enter mode: Enter inserts a newline", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    // Enter sends on a phone once Send key is set to Enter there (#1993).
+    ["mobile Enter mode: Enter sends", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false }, "send"],
+    ["mobile Enter mode: Enter steers", {}, { enterSendMode: "enter", isMobile: true }, "steer"],
+    ["mobile Enter mode: Alt+Enter follows up", { altKey: true }, { enterSendMode: "enter", isMobile: true }, "followup"],
+    ["mobile Enter mode: Shift+Enter inserts a newline", { shiftKey: true }, { enterSendMode: "enter", isMobile: true }, "native"],
+    ["mobile Enter mode: composition keeps its Enter", {}, { enterSendMode: "enter", isMobile: true, isComposingRef: { current: true } }, "native"],
+    ["mobile Enter mode: composition grace blocks sending", {}, { enterSendMode: "enter", isMobile: true, lastCompositionEndAtRef: { current: 950 } }, "prevented"],
+    ["mobile Enter mode: Enter picks a file", {}, { enterSendMode: "enter", isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Enter mode: Enter picks from history", {}, { enterSendMode: "enter", isMobile: true, historyMenuOpen: true }, "history"],
+    ["mobile Enter mode: Enter sends an exact slash command", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
     // An extension's dialog hides the menus (#1678): Enter must not pick from one the user cannot see.
     ["an open extension dialog hides slash completion", {}, { isStreaming: false, extensionUiOpen: true, slashMenuOpen: true, slashQuery: "help" }, "send"],
     ["an open extension dialog hides file completion", {}, { isStreaming: false, extensionUiOpen: true, atMenuOpen: true, atQuery: {} }, "send"],
@@ -161,6 +263,53 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       isComposing: Boolean(state.isComposingRef?.current || nativeEvent?.isComposing || nativeEvent?.keyCode === 229),
     }, keyState(state));
     assert.equal(keyActionLabel(action), expected, name);
+  }
+});
+
+test("Tab or the right arrow takes a suggested message and Esc dismisses it, after the menus", () => {
+  const base = { isStreaming: false, value: "" };
+  const cases = [
+    ["Tab", {}, {}, "acceptSuggestion"],
+    ["ArrowRight", {}, {}, "acceptSuggestion"],
+    ["Escape", {}, {}, "dismissSuggestion"],
+    ["Tab", { shiftKey: true }, {}, "native"],
+    ["Tab", { isComposing: true }, {}, "native"],
+    ["ArrowUp", {}, { inputHistory: ["earlier"] }, "openHistory"],
+    ["Escape", {}, { historyMenuOpen: true }, "closeHistory"],
+    ["a", {}, {}, "native"],
+  ];
+  for (const [key, keys, state, expected] of cases) {
+    const event = { key, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isInterrupt: key === "Escape", isComposing: false, ...keys };
+    assert.equal(composerKeyAction(event, { ...keyState({ ...base, ...state }), suggestionShown: true }).type, expected, `${key} ${JSON.stringify(keys)}`);
+  }
+  const tab = { key: "Tab", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isInterrupt: false, isComposing: false };
+  assert.equal(composerKeyAction(tab, keyState(base)).type, "native", "without a suggestion Tab moves the focus");
+});
+
+test("PageUp and PageDown scroll the transcript from the composer, as pi's fullscreen TUI does (#2351)", () => {
+  const cases = [
+    ["while a reply streams", {}, {}, "scrollTranscript"],
+    ["with a draft", {}, { isStreaming: false, value: "draft" }, "scrollTranscript"],
+    ["on a phone's hardware keyboard", {}, { isMobile: true }, "scrollTranscript"],
+    ["beside an extension's dialog, which hides the menus", {}, { extensionUiOpen: true, atMenuOpen: true, atQuery: {} }, "scrollTranscript"],
+    ["no transcript yet", {}, { onScrollTranscript: undefined }, "native"],
+    ["a draft that scrolls itself", {}, { draftScrolls: true, value: "long" }, "native"],
+    ["Shift selects by page", { shiftKey: true }, {}, "native"],
+    ["Ctrl switches browser tabs", { ctrlKey: true }, {}, "native"],
+    ["an IME composition keeps its candidate pages", { isComposing: true }, {}, "native"],
+    ["the slash menu", {}, { slashMenuOpen: true, slashQuery: "c" }, "native"],
+    ["the file menu", {}, { atMenuOpen: true, atQuery: {} }, "native"],
+    ["the session menu", {}, { hashMenuOpen: true, hashQuery: {} }, "native"],
+    ["the history menu", {}, { historyMenuOpen: true }, "native"],
+    ["argument completions", {}, { argumentCompletions: [{}] }, "native"],
+  ];
+  for (const [name, keys, state, expected] of cases) {
+    for (const [key, direction] of [["PageUp", "up"], ["PageDown", "down"]]) {
+      const action = composerKeyAction({
+        key, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isInterrupt: false, isComposing: false, ...keys,
+      }, keyState(state));
+      assert.deepEqual(action, expected === "native" ? { type: "native" } : { type: "scrollTranscript", direction }, `${key}: ${name}`);
+    }
   }
 });
 
@@ -308,6 +457,30 @@ test("a plain-text paste the browser dropped is inserted from the event's own te
   assert.deepEqual(paste({ text: "gone", connected: false }).inserted, []);
 });
 
+test("slash and session menus hide a miss without waiting for whitespace", () => {
+  assert.equal(showCompletionMenu("usr/local/bin", 0), false);
+  assert.equal(showCompletionMenu("2090", 0), false);
+  assert.equal(showCompletionMenu("agent harness", 0, true), true);
+  assert.equal(showCompletionMenu("agent harness", 0), false);
+  assert.equal(showCompletionMenu("agent", 1), true);
+  assert.equal(showCompletionMenu("", 0), true);
+});
+
+test("an empty menu can be dismissed but leaves the caret keys alone; IME owns its arrows", () => {
+  const slash = keyState({ value: "/usr/bin", slashMenuOpen: true, slashQuery: "usr/bin", displayedSlashCommands: [] });
+  const hash = keyState({ value: "see #2090", hashMenuOpen: true, hashQuery: { start: 4, query: "2090" } });
+  const commands = keyState({ value: "/", slashMenuOpen: true, slashQuery: "", displayedSlashCommands: BUILTIN_SLASH_COMMANDS });
+  for (const key of ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) {
+    assert.equal(composerKeyAction({ key }, slash).type, "native");
+    assert.equal(composerKeyAction({ key }, hash).type, "native");
+    assert.equal(composerKeyAction({ key }, commands).type, "moveSlash");
+    assert.equal(composerKeyAction({ key, isComposing: true }, commands).type, "native");
+  }
+  assert.equal(composerKeyAction({ key: "Escape" }, slash).type, "closeSlash");
+  assert.equal(composerKeyAction({ key: "Escape" }, hash).type, "closeHash");
+  assert.equal(composerKeyAction({ key: "Escape", isInterrupt: true }, { ...hash, isStreaming: true, canAbort: true }).type, "closeHash");
+});
+
 test("file mention arrows wrap around the match list", () => {
   const move = (key, atActiveIndex, length) => {
     const action = composerKeyAction(
@@ -346,6 +519,34 @@ test("shows the follow-up shortcut in the button tooltip", () => {
   assert.match(html, /aria-keyshortcuts="Alt\+Enter"/);
 });
 
+test("while an extension's question waits beside a run, the composer says so and its queue buttons wait", (t) => {
+  // A draft typed before the question came: the buttons would otherwise take it.
+  const draftKey = "waiting-extension-draft";
+  setDraft(draftKey, { value: "my answer", images: [] });
+  t.after(() => clearDraft(draftKey));
+  const render = (awaitsAnswer) => renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {}, onSteer() {}, onFollowUp() {}, isStreaming: true, extensionUiWaiting: true, awaitsAnswer, draftKey,
+    })),
+  );
+  const queueButtons = (html) => [...html.matchAll(/<button [^>]*aria-label="(?:Steer|Follow-up)"[^>]*>/g)].map((match) => match[0]);
+
+  const waiting = render(true);
+  assert.match(waiting, />my answer<\/textarea>/);
+  assert.match(waiting, /placeholder="Waiting for your answer above…"/);
+  assert.equal(queueButtons(waiting).length, 2);
+  for (const button of queueButtons(waiting)) {
+    assert.match(button, /\bdisabled=""/);
+    assert.match(button, /title="Waiting for your answer above…"/);
+  }
+
+  // A panel a command opened is there too, but asks nothing.
+  const running = render(false);
+  assert.match(running, /placeholder="Steer now \/ queue follow-up\.\.\."/);
+  assert.equal(queueButtons(running).length, 2);
+  for (const button of queueButtons(running)) assert.doesNotMatch(button, /\bdisabled=""/);
+});
+
 test("scrolls a long queue inside its own box, under the count and Recall (#1428)", () => {
   const html = renderToStaticMarkup(
     React.createElement(I18nProvider, null, React.createElement(ChatInput, {
@@ -381,6 +582,19 @@ test("the draft takes its text's direction", () => {
   );
 
   assert.match(html, /<textarea[^>]*\bdir="auto"/);
+});
+
+test("the composer textarea hides horizontal overflow so Safari does not draw a horizontal scrollbar over the placeholder", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {},
+    })),
+  );
+
+  const textareaTag = html.match(/<textarea\b[^>]*>/)?.[0] ?? "";
+  assert.match(textareaTag, /overflow-x:hidden/);
+  assert.match(textareaTag, /overflow-y:hidden/);
+  assert.doesNotMatch(textareaTag, /overflow:auto/);
 });
 
 test("ignores a pointer click that reaches Stop's slot just as the run ends", () => {
@@ -573,7 +787,7 @@ test("shows and locks the optimistic model while a switch is pending", () => {
   assert.match(html, /aria-busy="true"/);
   assert.match(html, /disabled=""/);
   assert.match(html, />DeepSeek V4 Flash</);
-  assert.match(html, /animation:spin 0\.8s linear infinite/);
+  assert.match(html, /class="animate-spin motion-reduce:animate-none"/);
 });
 
 test("the live model selector can reapply its current model without changing draft-field selection behavior", () => {
@@ -770,6 +984,7 @@ test("while a run streams, a bare /mcp opens Settings or is queued as before", a
   const run = async (value, handled, { mode = "steer", images = [], references = [] } = {}) => {
     const calls = { builtin: [], prompts: [], steered: [], steered: [], cleared: 0 };
     queueDraft(mode, {
+      awaitsAnswer: false,
       value,
       attachedImages: images,
       attachedReferencesRef: { current: references },
@@ -801,6 +1016,36 @@ test("while a run streams, a bare /mcp opens Settings or is queued as before", a
   const token = "[old chat](#session:11111111-2222-3333-4444-555555555555)";
   assert.deepEqual(await run("see this", false, { references: [reference] }), { builtin: [], prompts: [], steered: [`see this\n\n${token}`], cleared: 1 });
   assert.deepEqual(await run("", false, { mode: "followup", references: [reference] }), { builtin: [], prompts: [], steered: [token], cleared: 1 });
+});
+
+test("while an extension's question waits beside a run, no message is queued and the draft stays", async () => {
+  // Typed as the answer, it reached the agent as another message.
+  const run = async (value, { mode = "steer", images = [], handled = false } = {}) => {
+    const calls = [];
+    queueDraft(mode, {
+      awaitsAnswer: true,
+      value,
+      attachedImages: images,
+      attachedReferencesRef: { current: [] },
+      clearInput: () => calls.push("cleared"),
+      onBuiltinCommand: async () => ({ handled }),
+      runBuiltinCommand: async (message) => { calls.push(`ran ${message}`); return handled; },
+      handleSend: async () => calls.push("sent"),
+      onPromptWithStreamingBehavior: () => calls.push("queued"),
+      onSteer: () => calls.push("queued"),
+      onFollowUp: () => calls.push("queued"),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    return calls;
+  };
+  assert.deepEqual(await run("staging first please"), []);
+  assert.deepEqual(await run("staging first please", { mode: "followup" }), []);
+  assert.deepEqual(await run("like this", { images: [{}] }), []);
+  assert.deepEqual(await run("/skill:docx draft it"), []);
+  assert.deepEqual(await run("/mcp"), ["ran /mcp"]);
+  // A shell command and the composer's own commands are no message to the agent.
+  assert.deepEqual(await run("!git log -1"), ["sent"]);
+  assert.deepEqual(await run("/copy", { handled: true }), ["ran /copy"]);
 });
 
 test("handleSend lets a handled /mcp through while streaming and sends an unowned one when idle", async () => {
@@ -1084,6 +1329,14 @@ test("selector rows keep the default star and the floating save button in one gu
   const active = row({ active: true });
   assert.match(active, /aria-selected="true"/);
   assert.doesNotMatch(active, /border-left/);
+
+  // A keyboard highlight paints the hover's color at once, as its own option id; the current
+  // model's mark stays apart.
+  const highlighted = row({ highlighted: true, id: "picker-3" });
+  assert.match(highlighted, /class="hover-fade is-highlighted"[^>]*background:var\(--bg-hover\)/);
+  assert.match(highlighted, /id="picker-3" role="option" aria-selected="false"/);
+  assert.match(row({ highlighted: false }), /class="hover-fade"[^>]*background:transparent/);
+  assert.match(row({ highlighted: true, active: true }), /background:var\(--bg-selected\)/);
 });
 
 test("grows the composer to its text and hides the scrollbar until the text is taller than the box", () => {
@@ -1099,6 +1352,10 @@ test("grows the composer to its text and hides the scrollbar until the text is t
   autoGrowTextarea(empty);
   assert.equal(empty.style.height, "24px", "an empty box keeps the height CSS gives it, not its placeholder's lines");
   assert.equal(empty.style.overflowY, "hidden", "a wrapped placeholder never scrolls an empty composer");
+
+  const suggestion = { ...fake("", 48, 24), scrollHeight: 48, dataset: { suggestion: "true" } };
+  autoGrowTextarea(suggestion);
+  assert.equal(suggestion.style.height, "48px", "a suggested message shows whole");
 
   const oneLine = fake("hi", 24, 24);
   autoGrowTextarea(oneLine);

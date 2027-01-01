@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test, { mock } from "node:test";
 import vm from "node:vm";
+import { createJiti } from "jiti";
 
 const listeners = new Map();
 globalThis.self = {
@@ -112,12 +113,48 @@ test("push alerts again over an earlier task's notification (#701)", async () =>
   assert.equal(event.shown[0].options.renotify, true);
 });
 
+test("a dialog's push replaces the page's notification of that dialog quietly, however old", async () => {
+  const listed = [];
+  const event = dispatchPush(
+    { title: "Fix CI", body: "Delete build/?", url: "/?session=s1", tag: "pi-extension-ui:req-7", renotify: false },
+    [],
+    async (filter) => { listed.push(filter); return []; },
+  );
+  await event.pending;
+
+  assert.equal(event.shown.length, 1);
+  assert.equal(event.shown[0].options.tag, "pi-extension-ui:req-7");
+  assert.equal(event.shown[0].options.renotify, false);
+  assert.deepEqual(listed, [], "no lookup: the tag names one dialog");
+});
+
 test("push alerts when the browser cannot list notifications", async () => {
   const event = dispatchPush(completionPush, [], async () => { throw new Error("unsupported"); });
   await event.pending;
 
   assert.equal(event.shown.length, 1);
   assert.equal(event.shown[0].options.renotify, true);
+});
+
+test("push for the session in front of the person is shown without a sound", async (t) => {
+  const { createFrontSession } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("../lib/front-session.ts");
+  const held = [];
+  const locks = { query: async () => ({ held }), request: async (name, _options, run) => { held.push({ name }); await run(); } };
+  self.navigator = { locks };
+  t.after(() => { delete self.navigator; });
+  createFrontSession(locks, () => true).show("session-1");
+
+  const event = dispatchPush(completionPush, []);
+  await event.pending;
+  assert.equal(event.shown.length, 1, "iOS wants every push shown");
+  assert.equal(event.shown[0].options.silent, true);
+  assert.equal(event.shown[0].options.renotify, undefined);
+  assert.equal(event.shown[0].options.tag, completionPush.tag);
+
+  const other = dispatchPush({ ...completionPush, url: "/?session=session-2", tag: "pi-session-complete:session-2" }, []);
+  await other.pending;
+  assert.equal(other.shown[0].options.silent, undefined);
+  assert.equal(other.shown[0].options.renotify, true);
 });
 
 test("push ignores malformed payloads", async () => {

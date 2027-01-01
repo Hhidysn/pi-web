@@ -9,7 +9,7 @@
  * save writes the BOM and the line breaks back from the file on disk.
  */
 export function editableText(content: string): string {
-  return content.replace(/^﻿/, "").replace(/\r\n/g, "\n");
+  return content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
 }
 
 /**
@@ -45,6 +45,11 @@ export interface TextareaEdit {
   text: string;
   selectionStart: number;
   selectionEnd: number;
+}
+
+/** HTML that parses back to exactly `text`. */
+export function plainTextHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 }
 
 function outdentLine(line: string, unit: string): string {

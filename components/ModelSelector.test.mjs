@@ -32,8 +32,21 @@ test("filters model options by model name, id, provider, and provider/id", () =>
   assert.deepEqual(filterModelOptions(options, "gpt-6"), [options[1]]);
   assert.deepEqual(filterModelOptions(options, "acme/custom"), [options[2]]);
   assert.deepEqual(filterModelOptions(options, "gateway"), [options[2]]);
+  // Several words narrow one provider's models, in any order.
+  assert.deepEqual(filterModelOptions(options, "gateway custom"), [options[2]]);
+  assert.deepEqual(filterModelOptions(options, "one  Acme"), [options[2]]);
+  assert.deepEqual(filterModelOptions(options, "anthropic gpt"), []);
   assert.deepEqual(filterModelOptions(options, "   "), options);
   assert.deepEqual(filterModelOptions(options, "nonexistent"), []);
+});
+
+test("filters by a model's label, what pi's /model says after the name", () => {
+  const options = [
+    { provider: "llama.cpp", modelId: "qwen", name: "qwen", label: "preset" },
+    { provider: "llama.cpp", modelId: "org/qwen:Q4", name: "org/qwen:Q4", label: "hf cache \u00b7 draft for qwen" },
+  ];
+  assert.deepEqual(filterModelOptions(options, "preset"), [options[0]]);
+  assert.deepEqual(filterModelOptions(options, "draft qwen"), [options[1]]);
 });
 
 test("groups models by provider and labels each group with the provider's display name", () => {

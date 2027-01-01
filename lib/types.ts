@@ -36,8 +36,7 @@ export interface InlineImageContent {
 }
 
 /**
- * An image in the shape pi-web builds itself: a tool result's image the history defers to a
- * URL (`deferToolResultBase64Images()`), or the page's own copy of a prompt it just sent.
+ * A user or tool image deferred to a URL in history, or the page's own copy of a sent prompt.
  */
 export interface SourceImageContent {
   type: "image";
@@ -46,6 +45,8 @@ export interface SourceImageContent {
     media_type?: string;
     data?: string;
     url?: string;
+    /** A deferred upload's size in bytes, so it still matches the inline image of the prompt it was sent as. */
+    uploadBytes?: number;
   };
 }
 
@@ -203,12 +204,6 @@ export type ExtensionUiRequest =
   | {
       type: "extension_ui_request";
       id: string;
-      method: "setTitle";
-      title: string;
-    }
-  | {
-      type: "extension_ui_request";
-      id: string;
       method: "set_editor_text";
       text: string;
     }
@@ -219,6 +214,17 @@ export type ExtensionUiRequest =
       lines: string[];
       closed?: boolean;
       /**
+       * pi-web's own: no run waits for this one, so messages go to the agent beside it. A command
+       * opened it for itself, or it is an overlay that leaves the keys to the editor.
+       */
+      besideRun?: true;
+      /**
+       * pi-web's own: the extension asked for the whole terminal (an overlay `"100%"` wide and
+       * `"100%"` tall at most), so the page gives the panel the whole chat area and reports its
+       * rows as well as its columns (`extension_ui_resize`).
+       */
+      fullscreen?: true;
+      /**
        * pi-web's own: a web card answers this request (ADR 0008), and `lines` are its fallback.
        * A tool call's card, or the card a command's `custom()` named: its placement and the
        * JSON its `props()` returned at this render.
@@ -226,9 +232,16 @@ export type ExtensionUiRequest =
       webCard?: WebCardOnRequest;
     };
 
+/** A call another tool made while it ran (`ctx.executeTool()`, a codemode script's). */
+export type NestedToolCall = { name: string; args: unknown };
+
 export type WebCardOnRequest =
-  | { toolCallId: string }
+  /** `nestedTool`: the call has no tool card of its own in the page, so what it is comes along. */
+  | { toolCallId: string; nestedTool?: NestedToolCall }
   | { placement: "float" | "panel"; props?: unknown };
+
+/** The open request a tool call's web card answers. */
+export type WebCardWait = { requestId: string; nestedTool?: NestedToolCall };
 
 export type BlockingExtensionUiRequest = Extract<
   ExtensionUiRequest,
@@ -270,6 +283,8 @@ export interface SessionTreeNode {
   children: SessionTreeNode[];
   label?: string;
   compressedEntryIds?: string[];
+  /** A summary tree's count of folded entries, when `compressedEntryIds` keeps only those a reader needs. */
+  compressedCount?: number;
   branchPreview?: BranchPreview;
 }
 

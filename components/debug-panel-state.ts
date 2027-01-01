@@ -14,6 +14,7 @@ import type {
   DebugWrapperSnapshot,
 } from "@/lib/debug-types";
 import { listTrackedEventSources, readHttpProtocol, readPageVisibility, readRunningPoll } from "@/lib/page-debug";
+import { eventStreamsAreShared } from "@/lib/shared-event-source";
 import { projectNameOf } from "@/lib/session-tree";
 import type { SessionInfo, SubagentSessionStatus } from "@/lib/types";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
@@ -61,6 +62,7 @@ export const DEBUG_SOURCE_KIND_KEYS: Record<DebugTrackedEventSourceKind, Message
   agent: "debug.page.source.agent",
   "file-watch": "debug.page.source.fileWatch",
   terminal: "debug.page.source.terminal",
+  notifications: "settings.notifications",
 };
 
 export const DEBUG_SOURCE_STATE_KEYS: Record<DebugTrackedEventSource["state"], MessageKey> = {
@@ -309,6 +311,11 @@ export function readClientSession(reader: (() => DebugClientSession) | null): { 
   }
 }
 
+/** Streams that share one connection are not counted against HTTP/1.1's six: "http/1.1 ×1". */
+export function pageProtocol(protocol: string | null, shared: boolean): string | null {
+  return protocol === "http/1.1" && shared ? `${protocol} ×1` : protocol;
+}
+
 /** Reads the page: each source on its own, so one that throws costs only its own rows. */
 export function readDebugPage(
   reader: (() => DebugClientSession) | null,
@@ -322,7 +329,7 @@ export function readDebugPage(
     clientFailed: failed,
     sources: attempt(listTrackedEventSources, []),
     visibility: attempt<DebugPageVisibility | null>(readPageVisibility, null),
-    protocol: attempt(readHttpProtocol, null),
+    protocol: attempt(() => pageProtocol(readHttpProtocol(), eventStreamsAreShared()), null),
     runningPoll: attempt<DebugRunningPoll | null>(readRunningPoll, null),
     pollInFlightSince,
   };
@@ -651,7 +658,7 @@ export function poolSlots(sources: readonly DebugTrackedEventSource[], protocol:
   // Between an EventSource's retries nothing is connected: only open sources take a connection.
   const held = all.filter((slot) => !slot.connecting).length;
   // All of them, those past the cap too.
-  const kinds: Record<DebugTrackedEventSourceKind, number> = { agent: 0, "file-watch": 0, terminal: 0 };
+  const kinds: Record<DebugTrackedEventSourceKind, number> = { agent: 0, "file-watch": 0, terminal: 0, notifications: 0 };
   for (const slot of all) kinds[slot.kind] = (kinds[slot.kind] ?? 0) + 1;
   return {
     protocol,
@@ -1074,54 +1081,4 @@ export function debugSessionTitle(summary: DebugSessionSummary, idleInMs: number
   }
   if (summary.starts > 1) parts.push(t("debug.overlay.starts", { count: summary.starts }));
   return parts.join(" · ");
-}
-
-// ── Keyboard ──
-
-interface EscapeEvent {
-  key: string;
-  defaultPrevented: boolean;
-  /** Set once a handler stopped it: React's handlers run from `document` too, before the panel's. */
-  cancelBubble?: boolean;
-  isComposing?: boolean;
-  keyCode?: number;
-}
-
-/**
- * Whether an Escape that reached `document` closes the panel: not one something nearer took
- * (a menu, ChatInput stopping a run: preventDefault; the sidebar's search clearing itself:
- * stopPropagation), not an IME's, and not while a dialog is open over the page. Taking it
- * (preventDefault) keeps the window's Stop shortcut from also stopping the run.
- */
-export function shouldCloseDebugPanelOnEscape(event: EscapeEvent, dialogOpen: boolean): boolean {
-  return event.key === "Escape"
-    && !event.defaultPrevented
-    && !event.cancelBubble
-    && !event.isComposing
-    && event.keyCode !== 229
-    && !dialogOpen;
-}
-
-/** The part of `document` the panel's Escape reads; tests hand over a stand-in. */
-export interface DebugEscapeDocument {
-  readonly activeElement: Element | null;
-  querySelector(selector: string): Element | null;
-}
-
-/**
- * The panel's Escape listener for `document`. `onClose` hears whether focus was inside the panel,
- * which leaves the page with it: the caller then gives focus back to the Debug button. Focus
- * anywhere else (the composer, the button itself) stays where it is.
- */
-export function createDebugPanelEscapeListener(
-  doc: DebugEscapeDocument,
-  panel: () => { contains(other: Element | null): boolean } | null,
-  onClose: (restoreFocus: boolean) => void,
-): (event: EscapeEvent & { preventDefault(): void }) => void {
-  return (event) => {
-    if (!shouldCloseDebugPanelOnEscape(event, doc.querySelector('[aria-modal="true"]') !== null)) return;
-    event.preventDefault();
-    const active = doc.activeElement;
-    onClose(Boolean(active && panel()?.contains(active)));
-  };
 }

@@ -8,13 +8,17 @@ import { findDeferredModel, findDeferredStartupModel, rememberProviderModels } f
 import {
   createProjectCommandBashExtension,
   createProjectCommandPowerShellExtension,
+  createProjectCommandShellExtensions,
   preferUserBashExtension,
   preferUserPowerShellExtension,
+  preferUserProjectCommandExtensions,
 } from "./project-command-env";
-import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionPathCache, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readLatestSessionEntryId, resolveSessionPath, takeSessionManager } from "./session-reader";
+import { isBlankUserMessage } from "./message-display";
+import { sessionNotificationTitle } from "./session-fork-name";
 import { realPathOrResolved } from "./paths";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
-import { notifySessionComplete } from "./web-push";
+import { notifySessionComplete, notifySessionWaiting } from "./web-push";
 import type {
   SessionEntry,
   SessionInfo,
@@ -49,7 +53,13 @@ import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
-import { createPiWebBuiltinExtensions, createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
+import { prepareGitBranchSource } from "./extension-frame";
+import {
+  createPiWebBuiltinExtensions,
+  createSideChatBuiltinExtensions,
+  createSubagentCodemodeExtension,
+  createSubagentMcpExtensions,
+} from "./builtin-extensions";
 import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "./debug-types";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { createSubagentSkillsBinding } from "./subagent-skills";
@@ -68,6 +78,7 @@ import {
   SESSION_IDLE_TIMEOUT_MS,
   SESSION_SHUTDOWN_DEADLINE_MS,
   chatOnlyExtensionModelError,
+  isReadOnlyCommand,
   resolveActiveToolNames,
   type RpcSessionStartOptions,
 } from "./agent-session-wrapper";
@@ -88,6 +99,8 @@ declare global {
   /** Debug panel: the id a `__new__…`/`__recreate__…` start registered its wrapper under, while its lock is held. */
   var __piStartRegisteredIds: Map<string, string> | undefined;
   var __piStartingSessionCwds: Map<string, number> | undefined;
+  /** The manager each start of a saved session builds on, until its wrapper registers. */
+  var __piStartingManagers: Map<string, SessionManager> | undefined;
 }
 
 function getRegistry(): Map<string, AgentSessionWrapper> {
@@ -110,7 +123,11 @@ function getRegistry(): Map<string, AgentSessionWrapper> {
 function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
   const registry = getRegistry();
   const sessionId = wrapper.sessionId;
-  if (wrapper.sessionFile) cacheSessionPath(sessionId, wrapper.sessionFile);
+  if (wrapper.sessionFile) {
+    cacheSessionPath(sessionId, wrapper.sessionFile);
+    // A history read can refill the preview while async startup is in progress.
+    invalidateSessionManagerCache(wrapper.sessionFile);
+  }
   // A closing wrapper reports itself dead while extensions shut down, so the
   // next request registers a replacement under the same id. Finishing later,
   // the closing wrapper must not unregister that replacement.
@@ -250,6 +267,39 @@ export function getRpcSession(sessionId: string): AgentSessionWrapper | undefine
 export function getLiveRpcSession(sessionId: string): AgentSessionWrapper | undefined {
   const rpc = getRpcSession(sessionId);
   return rpc?.isAlive() ? rpc : undefined;
+}
+
+function getStartingManagers(): Map<string, SessionManager> {
+  if (!globalThis.__piStartingManagers) globalThis.__piStartingManagers = new Map();
+  return globalThis.__piStartingManagers;
+}
+
+/**
+ * The manager a start of this session is building its wrapper on. The page opens a session's
+ * event stream (which starts it) before its forced read, so the read lands inside the start:
+ * reading here spares a second parse of the file, which registration would only drop. Readers
+ * take what they need synchronously, as from a live wrapper. Left out once the file has moved
+ * past it, as `evictIfDiskAhead()` would drop the wrapper.
+ */
+export function getStartingSessionManager(sessionId: string): SessionManager | undefined {
+  const sm = getStartingManagers().get(sessionId);
+  if (!sm) return undefined;
+  const diskLatestId = readLatestSessionEntryId(sm.getSessionFile());
+  return !diskLatestId || sm.getEntry(diskLatestId) ? sm : undefined;
+}
+
+/**
+ * The pi CLI and the page can hold the same session file. The page's reads come from the file
+ * (GET /api/sessions/[id]), while a live wrapper keeps the leaf this process last appended
+ * under: once the CLI pushes the session forward and quits, the wrapper is behind, and a
+ * command sent through it would hang off that stale leaf, making the CLI's turns a dead
+ * branch (the page then regresses to the point it last wrote, #2075). Drop it before a command
+ * that writes, as a ?force=1 read does, so the start that follows opens the file to its end.
+ * A read-only command appends nothing and keeps the wrapper it has.
+ */
+export function evictStaleRpcSession(sessionId: string, commandType: string): boolean {
+  if (isReadOnlyCommand(commandType)) return false;
+  return getLiveRpcSession(sessionId)?.evictIfDiskAhead() === true;
 }
 
 /**
@@ -409,6 +459,20 @@ function runtimeMessageText(entry: SessionMessageEntry): string {
     .join(" ");
 }
 
+/**
+ * A live session's title for its pushes, as its sidebar row has it once the file is listed: `name`,
+ * else the first user message with text (scanSessionFileInfo()), a skill expansion as its command.
+ */
+export function runtimeNotificationTitle(name: string | undefined, manager: Pick<SessionManager, "getEntries">): string | undefined {
+  if (name) return sessionNotificationTitle({ name });
+  for (const entry of manager.getEntries()) {
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
+    const text = runtimeMessageText(entry);
+    if (text.trim()) return sessionNotificationTitle({ firstMessage: catalogFirstMessage(text) });
+  }
+  return undefined;
+}
+
 function runtimeMessageActivityMs(entry: SessionMessageEntry): number | undefined {
   if (entry.message.role !== "user" && entry.message.role !== "assistant") return undefined;
   if (typeof entry.message.timestamp === "number") return entry.message.timestamp;
@@ -437,11 +501,20 @@ export function withSubagentDisplayStatus(sessions: SessionInfo[]): SessionInfo[
 }
 
 /**
+ * A live wrapper's row, kept with what it was read from: the entry count, the leaf, the name, the
+ * file and whether it exists, and the run. Reading a row copies and walks every entry, which on a
+ * 60,000-entry session is milliseconds per wrapper and per list request.
+ */
+const runtimeRows = new WeakMap<object, { key: string; row: SessionInfo; prompted: boolean }>();
+
+/**
  * Return live sessions that should be visible in the session list. Pi delays
  * the first JSONL flush until an assistant message exists, so an accepted new
  * prompt must temporarily be described from its in-memory SessionManager.
+ * `listed`: ids whose row the caller already has from the persisted list, which
+ * wins over a live one (mergeSessionLists()), so their entries are never read.
  */
-export function getRpcSessionInfos(options: { includeTransient?: boolean } = {}): SessionInfo[] {
+export function getRpcSessionInfos(options: { includeTransient?: boolean; listed?: ReadonlySet<string> } = {}): SessionInfo[] {
   const sessions: SessionInfo[] = [];
   for (const session of getRegistry().values()) {
     if (typeof session.isAlive !== "function" || !session.isAlive()) continue;
@@ -449,54 +522,78 @@ export function getRpcSessionInfos(options: { includeTransient?: boolean } = {})
     const manager = session.inner?.sessionManager;
     if (!manager) continue;
     const header = manager.getHeader();
-    const entries = manager.getEntries();
-    const messages = entries.filter((entry): entry is SessionMessageEntry => entry.type === "message");
-    const firstUserMessage = messages.find((entry) => entry.message.role === "user");
+    const id = header?.id ?? session.sessionId;
+    if (options.listed?.has(id)) continue;
     const sessionFile = manager.getSessionFile() ?? session.sessionFile;
     const persisted = Boolean(sessionFile && existsSync(sessionFile));
-    const subagent = readSubagentRun(entries, header?.id ?? session.sessionId, sessionFile ?? "");
-    const side = subagent ? null : readSideRelation(entries);
+    const running = session.isRunning();
+    const key = [id, manager.getEntryCount(), manager.getLeafId(), manager.getSessionName(), sessionFile, persisted, running].join("\0");
+    let cached = runtimeRows.get(manager);
+    if (cached?.key !== key) {
+      cached = { key, ...readRuntimeRow(session, manager, header, id, sessionFile, persisted, running) };
+      runtimeRows.set(manager, cached);
+    }
 
     // An ensure_session call creates an idle, empty runtime while the composer
     // loads commands. Do not leak it into history before a prompt is accepted.
-    if (!persisted && !options.includeTransient && (!session.isRunning() || !firstUserMessage)) continue;
-
-    const created = header?.timestamp
-      ?? entries[0]?.timestamp
-      ?? new Date().toISOString();
-    const headerTimestamp = new Date(created).getTime();
-    let lastActivityMs = Number.isNaN(headerTimestamp) ? Date.now() : headerTimestamp;
-    for (const message of messages) {
-      const activityMs = runtimeMessageActivityMs(message);
-      if (activityMs !== undefined) lastActivityMs = Math.max(lastActivityMs, activityMs);
-    }
-
-    sessions.push({
-      path: sessionFile ?? "",
-      id: header?.id ?? session.sessionId,
-      cwd: header?.cwd ?? session.cwd,
-      name: manager.getSessionName(),
-      created,
-      modified: new Date(lastActivityMs).toISOString(),
-      messageCount: messages.length,
-      firstMessage: catalogFirstMessage(firstUserMessage ? runtimeMessageText(firstUserMessage) || "(no messages)" : "(no messages)"),
-      ...(subagent ? {
-        parentSessionId: subagent.parentSessionId,
-        relation: {
-          kind: "subagent" as const,
-          parentSessionId: subagent.parentSessionId,
-          profile: subagent.profile,
-          description: subagent.description,
-          status: session.isRunning() ? "running" as const : subagent.status,
-        },
-      } : side ? {
-        parentSessionId: side.parentSessionId,
-        relation: { kind: "side" as const, ...side },
-      } : {}),
-      transient: !persisted,
-    });
+    if (!persisted && !options.includeTransient && (!running || !cached.prompted)) continue;
+    sessions.push(cached.row);
   }
   return sessions;
+}
+
+type RuntimeSessionManager = NonNullable<AgentSessionWrapper["inner"]>["sessionManager"];
+
+function readRuntimeRow(
+  session: AgentSessionWrapper,
+  manager: RuntimeSessionManager,
+  header: ReturnType<RuntimeSessionManager["getHeader"]>,
+  id: string,
+  sessionFile: string | undefined,
+  persisted: boolean,
+  running: boolean,
+): { row: SessionInfo; prompted: boolean } {
+  const entries = manager.getEntries();
+  const messages = entries.filter((entry): entry is SessionMessageEntry => entry.type === "message");
+  const firstUserMessage = messages.find((entry) => entry.message.role === "user" && !isBlankUserMessage(entry.message));
+  const subagent = readSubagentRun(entries, id, sessionFile ?? "");
+  const side = subagent ? null : readSideRelation(entries);
+
+  const created = header?.timestamp
+    ?? entries[0]?.timestamp
+    ?? new Date().toISOString();
+  const headerTimestamp = new Date(created).getTime();
+  let lastActivityMs = Number.isNaN(headerTimestamp) ? Date.now() : headerTimestamp;
+  for (const message of messages) {
+    const activityMs = runtimeMessageActivityMs(message);
+    if (activityMs !== undefined) lastActivityMs = Math.max(lastActivityMs, activityMs);
+  }
+
+  const row: SessionInfo = {
+    path: sessionFile ?? "",
+    id,
+    cwd: header?.cwd ?? session.cwd,
+    name: manager.getSessionName(),
+    created,
+    modified: new Date(lastActivityMs).toISOString(),
+    messageCount: messages.length,
+    firstMessage: catalogFirstMessage(firstUserMessage ? runtimeMessageText(firstUserMessage) || "(no messages)" : "(no messages)"),
+    ...(subagent ? {
+      parentSessionId: subagent.parentSessionId,
+      relation: {
+        kind: "subagent" as const,
+        parentSessionId: subagent.parentSessionId,
+        profile: subagent.profile,
+        description: subagent.description,
+        status: running ? "running" as const : subagent.status,
+      },
+    } : side ? {
+      parentSessionId: side.parentSessionId,
+      relation: { kind: "side" as const, ...side },
+    } : {}),
+    transient: !persisted,
+  };
+  return { row, prompted: Boolean(firstUserMessage) };
 }
 
 export function hasBusyRpcSessionForCwd(cwd: string): boolean {
@@ -720,7 +817,9 @@ export async function startRpcSession(
       invalidateSessionListCache();
       throw refusal("Session not found", 404);
     }
-    sessionManager = SessionManager.open(sessionFile, undefined);
+    // The page's read of the session usually parsed the file just now: write through that
+    // manager rather than parse it again. The read cache gives it up either way.
+    sessionManager = takeSessionManager(sessionFile) ?? SessionManager.open(sessionFile, undefined);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, undefined);
@@ -764,6 +863,11 @@ export async function startRpcSession(
     ? sideRequestToolNames(pinnedToolNames, sideSystemMessages)
     : pinnedToolNames;
   const finishStartingSession = trackStartingSession(sessionCwd);
+  const startingManagers = getStartingManagers();
+  const forgetStartingManager = () => {
+    if (startingManagers.get(sessionId) === sessionManager) startingManagers.delete(sessionId);
+  };
+  if (sessionFile) startingManagers.set(sessionId, sessionManager);
   const starting = (async () => {
     // Some extensions access the SDK's global theme even outside the terminal UI.
     if (!chatOnly) initTheme();
@@ -820,6 +924,8 @@ export async function startRpcSession(
     const builtins = subagentResources || chatOnly || sideChatTools
       ? undefined
       : await createPiWebBuiltinExtensions({ agentDir });
+    // A side chat loads only `codemode`, where a normal session loads all three (ADR 0007).
+    const sideBuiltins = sideChatTools ? await createSideChatBuiltinExtensions() : [];
     const subagentCodemode = subagentResources?.codemode
       ? await createSubagentCodemodeExtension({
           agentDir,
@@ -844,6 +950,13 @@ export async function startRpcSession(
       skills: subagentResources.skills,
       exactSystemPrompt: subagentExactPrompt,
     }) : undefined;
+    const subagentProjectCommandExtensions = subagentResources && !chatOnly
+      ? createProjectCommandShellExtensions({
+          cwd: sessionCwd,
+          settings: settingsManager,
+          tools: subagentResources.tools,
+        })
+      : [];
     const subagentExtensionFactories = [
       // A shared runtime has the provider already, from the parent's own load.
       ...(parentModelRuntime ? [] : [llamaCppExtension]),
@@ -852,9 +965,20 @@ export async function startRpcSession(
         ? [...subagentMcp.extensions, createSubagentMcpPolicyExtension(() => subagentResources)]
         : []),
       ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
+      ...subagentProjectCommandExtensions,
     ];
+    const subagentBaseLoaderOptions = subagentResources
+      ? subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager))
+      : undefined;
+    const subagentExtensionsOverride = subagentBaseLoaderOptions && subagentProjectCommandExtensions.length > 0
+      ? (base: Parameters<typeof preferUserProjectCommandExtensions>[0]) => preferUserProjectCommandExtensions(
+          subagentBaseLoaderOptions.extensionsOverride ? subagentBaseLoaderOptions.extensionsOverride(base) : base,
+        )
+      : subagentBaseLoaderOptions?.extensionsOverride;
     const eventBus = createEventBus();
     const webPlugins = new WebPluginHost(eventBus);
+    // Before any wrapper exists: an extension's footer reads the git branch as it is created.
+    await prepareGitBranchSource();
     const services = await createAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
@@ -865,7 +989,8 @@ export async function startRpcSession(
         eventBus,
         ...(subagentResources
         ? {
-            ...subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager)),
+            ...subagentBaseLoaderOptions,
+            ...(subagentExtensionsOverride ? { extensionsOverride: subagentExtensionsOverride } : {}),
             ...skillsBinding!.loaderOptions,
             extensionFactories: subagentExtensionFactories,
             ...subagentPromptLoaderOptions({
@@ -878,7 +1003,7 @@ export async function startRpcSession(
         : {
             extensionFactories: [
               llamaCppExtension,
-              ...(builtins?.extensions ?? []),
+              ...(builtins?.extensions ?? sideBuiltins),
               createReadOnlyMcpPolicyExtension(),
               ...(sideChatTools
                 ? [createSideChatToolPolicyExtension(resolveShellTools(
@@ -1025,6 +1150,7 @@ export async function startRpcSession(
       diagnostics: services.diagnostics,
       modelsJsonError: services.modelRuntime.getError(),
       extensions: services.resourceLoader.getExtensions(),
+      prompts: services.resourceLoader.getPrompts(),
     });
     for (const issue of startupIssues) console.warn(`[pi-web] session ${inner.sessionId}: ${issue.message}`);
     // pi's "Could not restore model X. Using Y" holds unless the deferred switch below reaches X.
@@ -1062,9 +1188,14 @@ export async function startRpcSession(
       rememberWebCards: !chatOnly && !subagentResources && !isSideChat,
       exactSystemPrompt,
       chatOnly,
-      onAgentRunComplete: (completedSessionId, sessionName) => {
-        void notifySessionComplete(completedSessionId, sessionName).catch((error) => {
+      onAgentRunComplete: (completedSessionId, sessionName, failed, reply) => {
+        void notifySessionComplete(completedSessionId, runtimeNotificationTitle(sessionName, inner.sessionManager), failed, reply).catch((error) => {
           console.error("[pi-web] failed to send completion push:", error instanceof Error ? error.message : error);
+        });
+      },
+      onAwaitingInput: (waitingSessionId, sessionName, requestId, message) => {
+        void notifySessionWaiting(waitingSessionId, runtimeNotificationTitle(sessionName, inner.sessionManager), requestId, message).catch((error) => {
+          console.error("[pi-web] failed to send waiting push:", error instanceof Error ? error.message : error);
         });
       },
       suppressCompletionNotifications: Boolean(subagentResources) || isSideChat,
@@ -1074,6 +1205,13 @@ export async function startRpcSession(
       ...(mcpHost ? { mcpHost } : {}),
       ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),
       sideChat: isSideChat,
+      // An extension command's ctx.newSession(): a session of its own, started as any other (#2155).
+      ...(subagentResources || isSideChat || chatOnly
+        ? {}
+        : {
+          startNewSession: async (newSessionId: string, newSessionFile: string, newOptions: RpcSessionStartOptions) =>
+            (await startRpcSession(newSessionId, newSessionFile, undefined, newOptions)).session,
+        }),
       // A subagent's or side chat's tab would say again what its parent's page said.
       ...(subagentResources || isSideChat ? {} : { startupIssues: limitStartupNotices(startupIssues) }),
       ...(switchToDeferredModel && deferredModel
@@ -1084,10 +1222,12 @@ export async function startRpcSession(
         : {}),
     });
     const realSessionId = inner.sessionId as string;
+    forgetStartingManager();
     registerRpcWrapper(wrapper);
     recordStartRegisteredId(sessionId, realSessionId);
 
     if (!switchToDeferredModel) reportRestoreFallback();
+    void wrapper.warnAnthropicExtraUsage();
     if (!chatOnly) {
       // The start answers with the deferred model switched to, unless session_start waits on a dialog.
       if (switchToDeferredModel) await wrapper.waitForStateRead().catch(() => undefined);
@@ -1100,6 +1240,7 @@ export async function startRpcSession(
 
     return { session: wrapper, realSessionId };
   })().finally(() => {
+    forgetStartingManager();
     locks.delete(sessionId);
     forgetStartRegisteredId(sessionId);
     finishStartingSession();

@@ -179,6 +179,17 @@ export function FileIcon(props: SidebarIconProps) {
   );
 }
 
+/** Opens something in the right panel; `filled` while it is open there. */
+export function SidePanelIcon({ filled, ...props }: SidebarIconProps & { filled?: boolean }) {
+  return (
+    <SidebarIcon {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M15 4v16" />
+      {filled && <path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4z" fill="currentColor" />}
+    </SidebarIcon>
+  );
+}
+
 export function FolderPlusIcon(props: SidebarIconProps) {
   return (
     <SidebarIcon {...props}>
@@ -241,6 +252,15 @@ export function DownloadIcon(props: SidebarIconProps) {
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <path d="m7 10 5 5 5-5" />
       <path d="M12 15V3" />
+    </SidebarIcon>
+  );
+}
+
+export function CopyIcon(props: SidebarIconProps) {
+  return (
+    <SidebarIcon {...props}>
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
     </SidebarIcon>
   );
 }

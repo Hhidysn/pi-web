@@ -10,6 +10,17 @@ export const extensionSource = `export default function (pi) {
         result = await ctx.ui.input("E2E after timeout");
       } else if (mode === "select") {
         result = await ctx.ui.select("E2E select", Array.from({ length: 30 }, (_, i) => "Option " + (i + 1)));
+      } else if (mode === "delayed-select") {
+        // Opens while the person is already typing their next message.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        result = await ctx.ui.select("E2E delayed-select", ["Yes", "No"]);
+      } else if (mode === "delayed-panel") {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        result = await ctx.ui.custom((tui, theme, keybindings, done) => ({
+          render: () => ["E2E delayed-panel"],
+          handleInput: (data) => done(data === "\\x1b" ? "closed" : "key " + JSON.stringify(data)),
+          invalidate() {},
+        }), { overlay: true });
       } else if (mode === "prose" || mode === "prose-again") {
         result = await ctx.ui.confirm("E2E prose", "A long sentence that wraps. ".repeat(60));
       } else if (mode === "code") {
@@ -33,6 +44,22 @@ export const extensionSource = `export default function (pi) {
           handleInput: (data) => { if (data === "\\x1b") done("closed"); },
           invalidate() {},
         }), { overlay: true, overlayOptions: { width: 140 } });
+      } else if (mode === "panel-wrap") {
+        // Word-wrapped to the width it is given, so most lines end short of it.
+        const words = "Wrap these words to the width the panel gives, as a question with its answers would. ".repeat(12).trim().split(" ");
+        result = await ctx.ui.custom((tui, theme, keybindings, done) => ({
+          render: (width) => {
+            const lines = ["E2E panel-wrap " + width];
+            for (const word of words) {
+              const last = lines.length > 1 ? lines[lines.length - 1] : null;
+              if (last !== null && last.length + 1 + word.length <= width) lines[lines.length - 1] = last + " " + word;
+              else lines.push(word);
+            }
+            return lines;
+          },
+          handleInput: (data) => { if (data === "\\x1b") done("closed"); },
+          invalidate() {},
+        }), { overlay: true, overlayOptions: { width: 118 } });
       } else if (mode === "card") {
         // A command's web card placed in the panel (ADR 0008), as pi-tic-tac-toe opens its board.
         let count = 0;
@@ -115,6 +142,54 @@ export async function checkExtensionDialogs(page, artifacts, width) {
     await page.keyboard.press("Enter");
     await select.waitFor({ state: "hidden" });
     await finish("select", "Option 30");
+
+    // A question that opens while the person writes leaves the focus in the draft, where the
+    // next Space would otherwise answer its first option; Shift+Tab from the composer reaches it.
+    // Over an empty composer, as right after sending, it takes the focus.
+    for (const mode of ["delayed-select", "delayed-panel"]) {
+      await page.mouse.move(0, 0);
+      await page.locator("[data-minimap-preview-box]").waitFor({ state: "hidden" });
+      const composer = page.locator("textarea").last();
+      await composer.fill(`/e2e-dialog ${mode}`);
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await composer.focus();
+      await page.keyboard.type("Next message");
+      const dialog = mode === "delayed-select"
+        ? page.getByRole("dialog", { name: "E2E delayed-select", exact: true })
+        : page.getByRole("dialog").filter({ hasText: "E2E delayed-panel" });
+      await dialog.waitFor();
+      const before = commands.length;
+      await page.keyboard.type(" too");
+      assert.equal(await composer.inputValue(), "Next message too", "Keys typed after the question opens stay in the draft");
+      await page.waitForTimeout(300);
+      assert.equal(commands.slice(before).some(command => command.type === "extension_ui_response" || command.type === "extension_ui_input"), false, "The draft's keys must not answer the question");
+      await page.keyboard.press("Shift+Tab");
+      assert.ok(await page.locator(":focus").evaluate(element => !!element.closest('[role="dialog"]')), "Shift+Tab from the composer reaches the question");
+      if (mode === "delayed-select") {
+        // Past Cancel, the last option; Enter on it answers as before.
+        await page.keyboard.press("Shift+Tab");
+        assert.equal(await page.locator(":focus").textContent(), "No");
+        await page.keyboard.press("Enter");
+      } else {
+        await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      }
+      await dialog.waitFor({ state: "hidden" });
+      await finish(mode, mode === "delayed-select" ? "No" : "closed");
+      await page.waitForFunction((element) => document.activeElement === element, await composer.elementHandle());
+      await composer.fill("");
+    }
+    {
+      const composer = page.locator("textarea").last();
+      await composer.fill("/e2e-dialog delayed-select");
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await composer.focus();
+      const dialog = page.getByRole("dialog", { name: "E2E delayed-select", exact: true });
+      await dialog.waitFor();
+      await page.waitForFunction(() => document.activeElement?.textContent === "Yes");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await finish("delayed-select", "undefined");
+    }
 
     for (const mode of ["select", "confirm", "input", "editor"]) {
       const dialog = await start(mode);
@@ -271,7 +346,7 @@ export async function checkExtensionDialogSizing(page, width) {
     return dialog;
   };
   const close = async (dialog, mode, result) => {
-    await dialog.getByRole("button", { name: mode === "panel" ? "Close" : "Cancel", exact: true }).click();
+    await dialog.getByRole("button", { name: mode.startsWith("panel") ? "Close" : "Cancel", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     await page.getByText(`E2E ${mode} result: ${result}`, { exact: true }).waitFor();
     await page.getByRole("button", { name: "Stop agent", exact: true }).waitFor({ state: "hidden" });
@@ -309,14 +384,39 @@ export async function checkExtensionDialogSizing(page, width) {
   assert.equal(await scrollsSideways(huge), false, "Code wider than the screen wraps instead of scrolling sideways");
   await close(huge, "huge", "false");
 
-  // A custom panel shows its lines whole when they are wider than 920px and the screen allows.
+  // A custom panel shows its lines whole when they are wider than 920px and the screen allows;
+  // where it does not (a phone), the component renders again to the columns the panel holds,
+  // as pi's TUI clamps an overlay to its terminal.
   const panel = await start("panel", null);
+  await page.waitForFunction(() => {
+    const pre = document.querySelector(".extension-custom-panel pre");
+    return pre && pre.scrollWidth - pre.clientWidth <= 1;
+  });
   const panelWidth = await settledWidth(page, panel);
   const panelAvailable = await availableWidth(panel);
   assert.ok(panelWidth <= panelAvailable + 1, "The panel stays inside the content region");
-  if (panelWidth < panelAvailable - 1) assert.equal(await scrollsSideways(panel), false, "A panel that is not capped shows its lines whole");
+  assert.equal(await scrollsSideways(panel), false, "The panel shows its lines whole");
   assert.ok(panelWidth >= Math.min(920, panelAvailable) - 1, "The panel is never narrower than before");
   await close(panel, "panel", "closed");
+
+  // Word-wrapped lines end short of the width. The panel is as wide as its lines, so it must
+  // report the width it could take, not its own: else each render narrows the next.
+  const wrapped = await start("panel-wrap", null);
+  const renderedWidth = await wrapped.locator("pre").evaluate((pre) => new Promise((resolve) => {
+    const read = () => Number(/^E2E panel-wrap (\d+)/.exec(pre.textContent ?? "")?.[1]);
+    let last = read();
+    let steady = 0;
+    const timer = setInterval(() => {
+      const now = read();
+      steady = now === last ? steady + 1 : 0;
+      last = now;
+      if (steady >= 6) { clearInterval(timer); resolve(now); }
+    }, 150);
+  }));
+  if (width > 600) assert.equal(renderedWidth, 118, "A panel with room renders at the width asked for");
+  else assert.ok(renderedWidth < 118, `A phone's panel renders narrower, got ${renderedWidth}`);
+  assert.equal(await scrollsSideways(wrapped), false, "The wrapped panel shows its lines whole");
+  await close(wrapped, "panel-wrap", "closed");
 
   console.log(`PASS: ${width}px extension dialogs fit their content (prose ${Math.round(proseWidth)}px, code ${Math.round(codeWidth)}px, panel ${Math.round(panelWidth)}px of ${Math.round(available)}px)`);
 }

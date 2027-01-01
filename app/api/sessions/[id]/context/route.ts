@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { resolveSessionPath, openSessionManager, buildSessionContext } from "@/lib/session-reader";
-import { getLiveRpcSession } from "@/lib/rpc-manager";
-import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
+import { resolveSessionPath, openSessionManager, buildSessionContext, branchHolds } from "@/lib/session-reader";
+import { getLiveRpcSession, getStartingSessionManager } from "@/lib/rpc-manager";
+import { attachTranscriptNotices, readSessionTranscriptNoticesOf } from "@/lib/transcript-notices-server";
 
 export async function GET(
   req: Request,
@@ -18,32 +18,39 @@ export async function GET(
   const rawTail = Number(url.searchParams.get("tail"));
   const tail = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50;
   const before = url.searchParams.get("before") ?? undefined;
+  // `through` (a search hit) extends the page down to that entry, however far.
+  const through = url.searchParams.get("through") ?? undefined;
 
   try {
     const liveRpc = getLiveRpcSession(id);
-    const filePath = liveRpc ? null : await resolveSessionPath(id);
-    if (!liveRpc && !filePath) {
+    // Taken before any await: the start may register its wrapper meanwhile.
+    const startingSm = liveRpc ? undefined : getStartingSessionManager(id);
+    const filePath = liveRpc || startingSm ? null : await resolveSessionPath(id);
+    if (!liveRpc && !startingSm && !filePath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const sm = liveRpc?.inner.sessionManager ?? openSessionManager(filePath!);
+    const sm = liveRpc?.inner.sessionManager ?? startingSm ?? openSessionManager(filePath!);
     // `before` is the oldest entry already on the client; fetch its ancestors
     // only (excludeLeaf) so prepending the page does not duplicate `before`.
     const entries = sm.getEntries();
     // Without a leaf, pi's own, as the full read walks from: the reply names it.
     const branchLeafId = leafId ?? sm.getLeafId();
-    const transcriptNotices = readSessionTranscriptNotices({
-      entries: entries,
-      cwd: sm.getHeader()?.cwd ?? "",
-      leafId: branchLeafId,
-      models: liveRpc?.inner.modelRuntime,
-    });
+    // A hit on another branch: no page, rather than the whole branch searched for it.
+    const getEntry = (entryId: string) => sm.getEntry(entryId);
+    if (through && !branchHolds(entries, before ?? branchLeafId, through, getEntry)) {
+      return NextResponse.json({ context: null, tail, before: before ?? null, leafId: branchLeafId });
+    }
+    const transcriptNotices = readSessionTranscriptNoticesOf(sm, entries, liveRpc?.inner.modelRuntime, branchLeafId);
     const context = attachTranscriptNotices(buildSessionContext(entries, before ?? branchLeafId, {
       deferThinking,
       deferToolResultImages,
+      deferUploads: url.searchParams.get("deferUploads") === "1",
       tail,
       excludeLeaf: Boolean(before),
+      through,
       sessionId: id,
+      getEntry,
     }), transcriptNotices);
 
     return NextResponse.json({ context, tail, before: before ?? null, leafId: branchLeafId });

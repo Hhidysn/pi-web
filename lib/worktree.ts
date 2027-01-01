@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { existsSync, mkdirSync, readFileSync, realpath, realpathSync } from "fs";
 import { access, lstat } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join, normalize, resolve } from "path";
 import { promisify } from "util";
 import { allowFileRoot } from "./allowed-roots";
 import { projectGitEnvironment } from "./git-environment";
@@ -42,9 +42,39 @@ declare global {
   var __piProjectCache: Map<string, { info: ProjectInfo; expiresAt: number }> | undefined;
   var __piProjectRefresh: Map<string, Promise<ProjectInfo>> | undefined;
   var __piProjectCacheGeneration: number | undefined;
+  var __piProjectResolveSlots: ProjectResolveSlots | undefined;
 }
 
 const PROJECT_CACHE_TTL_MS = 60_000;
+
+/**
+ * At most this many cwds resolve (run git) at once. A session list fans out
+ * over every project cwd and they all expire in the same minute: 59 cwds
+ * spawning git in one tick held the event loop over 100 ms (about 2 ms of
+ * synchronous spawn each). A lookup someone awaits (a cold cwd) takes the next
+ * free slot before the stale refreshes nobody waits for.
+ */
+const MAX_CONCURRENT_PROJECT_RESOLVES = 6;
+
+interface ProjectResolveSlots {
+  active: number;
+  awaited: Array<() => void>;
+  background: Array<() => void>;
+}
+
+async function withProjectResolveSlot<T>(awaited: boolean, run: () => Promise<T>): Promise<T> {
+  const slots = (globalThis.__piProjectResolveSlots ??= { active: 0, awaited: [], background: [] });
+  if (slots.active < MAX_CONCURRENT_PROJECT_RESOLVES) slots.active += 1;
+  else await new Promise<void>((start) => (awaited ? slots.awaited : slots.background).push(start));
+  try {
+    return await run();
+  } finally {
+    // The slot passes straight to the next waiter, so `active` counts it throughout.
+    const next = slots.awaited.shift() ?? slots.background.shift();
+    if (next) next();
+    else slots.active -= 1;
+  }
+}
 
 function getProjectCache(): Map<string, { info: ProjectInfo; expiresAt: number }> {
   if (!globalThis.__piProjectCache) globalThis.__piProjectCache = new Map();
@@ -156,6 +186,14 @@ function checkInferredRepo(repoRoot: string): Promise<string | null> {
   return task;
 }
 
+// A repository's worktree folder is its own path plus this; `removedWorktreeRepo()` strips it back.
+const DEFAULT_WORKTREE_BASE_SUFFIX = "-worktrees";
+
+/** `PI_WEB_WORKTREE_BASE_SUFFIX`; blank falls back to the default. */
+function worktreeBaseSuffix(): string {
+  return process.env.PI_WEB_WORKTREE_BASE_SUFFIX?.trim() || DEFAULT_WORKTREE_BASE_SUFFIX;
+}
+
 async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | null> {
   const repoRoot = removedWorktreeRepo(cwd);
   const projectRoot = repoRoot && await checkInferredRepo(repoRoot);
@@ -163,8 +201,12 @@ async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | nul
 }
 
 function removedWorktreeRepo(cwd: string): string | null {
+  // Spelled as `resolveWorktreeBaseDir()` resolves it: the platform's separators
+  // (`/wt` is `\wt` on Windows) and no trailing one.
+  const suffix = normalize(worktreeBaseSuffix()).replace(/[\\/]+$/, "");
   const parent = dirname(cwd);
-  return parent.endsWith("-worktrees") ? parent.slice(0, -"-worktrees".length) || null : null;
+  if (!suffix || !parent.endsWith(suffix)) return null;
+  return parent.slice(0, -suffix.length) || null;
 }
 
 /**
@@ -176,7 +218,7 @@ function removedWorktreeRepo(cwd: string): string | null {
  * Inference is by that naming convention and a sibling that is a repository
  * (`<repoRoot>/.git`, or a bare clone), never by `git worktree list`: `git worktree remove`
  * deletes the directory *and* its admin entry, so nothing survives to ask. It names one
- * folder and nothing else — the parent of the cwd with a `-worktrees` suffix stripped.
+ * folder and nothing else — the parent of the cwd with `PI_WEB_WORKTREE_BASE_SUFFIX` stripped.
  * `/api/models`, which answers *for* such a cwd, takes the repo as just another cwd and
  * re-checks it against the allowed roots itself. `resolveProject()` asks the same
  * question without blocking (`inferRemovedWorktreeAsync()`).
@@ -198,7 +240,8 @@ export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
  * that the stale value is still returned immediately while a background
  * refresh re-runs git; callers (chiefly the session list, which fans out over
  * every project cwd) therefore never wait on git subprocesses once a cwd has
- * been resolved once. Concurrent lookups for the same cwd, cold or stale, share one promise.
+ * been resolved once. Concurrent lookups for the same cwd, cold or stale, share one promise,
+ * and at most MAX_CONCURRENT_PROJECT_RESOLVES cwds run git at once.
  * add/removeWorktree invalidate eagerly via invalidateProjectCache().
  *
  * Transient git failures are the exception: the caller gets a cwd-only
@@ -211,7 +254,7 @@ export async function resolveProject(cwd: string): Promise<ProjectInfo> {
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.info;
 
-  const task = refreshProject(cwd);
+  const task = refreshProject(cwd, !cached);
   if (cached) {
     void task.catch(() => undefined);
     return cached.info;
@@ -226,12 +269,12 @@ export async function resolveProject(cwd: string): Promise<ProjectInfo> {
   }
 }
 
-function refreshProject(cwd: string): Promise<ProjectInfo> {
+function refreshProject(cwd: string, awaited: boolean): Promise<ProjectInfo> {
   const inflight = (globalThis.__piProjectRefresh ??= new Map<string, Promise<ProjectInfo>>());
   const current = inflight.get(cwd);
   if (current) return current;
   const generation = globalThis.__piProjectCacheGeneration ?? 0;
-  const task = resolveProjectUncached(cwd)
+  const task = withProjectResolveSlot(awaited, () => resolveProjectUncached(cwd))
     .then((info) => {
       if ((globalThis.__piProjectCacheGeneration ?? 0) === generation) {
         getProjectCache().set(cwd, { info, expiresAt: Date.now() + PROJECT_CACHE_TTL_MS });
@@ -245,18 +288,38 @@ function refreshProject(cwd: string): Promise<ProjectInfo> {
   return task;
 }
 
+const REPOSITORY_PATH_ARGS = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel"];
+
+/** git's refusal of `HEAD` as a revision: a branch with no commit yet (a fresh `git init`). */
+function isUnbornHeadError(error: unknown): boolean {
+  const stderr = (error as { stderr?: unknown } | null)?.stderr;
+  return typeof stderr === "string" && stderr.includes("ambiguous argument 'HEAD': unknown revision");
+}
+
+/**
+ * The common git dir, git dir, top level and current branch (`HEAD` when detached),
+ * in one git run. Before the first commit `--abbrev-ref HEAD` has no revision to name
+ * and fails the whole run, so the paths are asked again without it and the branch
+ * is read from where HEAD points.
+ */
+async function readRepositoryAndBranch(cwd: string): Promise<string[]> {
+  try {
+    const out = await git(cwd, [...REPOSITORY_PATH_ARGS, "--abbrev-ref", "HEAD"]);
+    return out.split("\n").map((l) => l.trim());
+  } catch (error) {
+    if (!isUnbornHeadError(error)) throw error;
+    const paths = (await git(cwd, REPOSITORY_PATH_ARGS)).split("\n").map((l) => l.trim());
+    return [...paths.slice(0, 3), await git(cwd, ["symbolic-ref", "-q", "--short", "HEAD"])];
+  }
+}
+
 async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
   let info: ProjectInfo;
   try {
     if (!await pathExists(cwd)) {
       return (await inferRemovedWorktreeAsync(cwd)) ?? projectFallback(cwd);
     }
-    const out = await git(cwd, [
-      "rev-parse", "--path-format=absolute",
-      "--git-common-dir", "--git-dir", "--show-toplevel",
-      "--abbrev-ref", "HEAD",
-    ]);
-    const [commonDirRaw, gitDirRaw, toplevelRaw, ref] = out.split("\n").map((l) => l.trim());
+    const [commonDirRaw, gitDirRaw, toplevelRaw, ref] = await readRepositoryAndBranch(cwd);
     // Only the first three lines are paths — `ref` is a branch name and must
     // keep its forward slashes (`feature/foo`).
     const [commonDir, gitDir, toplevel] = [commonDirRaw, gitDirRaw, toplevelRaw].map(toNativePath);
@@ -393,6 +456,15 @@ export async function isWorktreeRoot(cwd: string): Promise<boolean | null> {
   }
 }
 
+/**
+ * The base folder for a repository's linked checkouts. Joined with `concat()`: `next build`
+ * traces the files a path may name, and reads `resolve()` of an all-variable template string
+ * as every file of the project, agent worktrees included (`lib/file-tracing.test.mjs`).
+ */
+export function resolveWorktreeBaseDir(repoRoot: string): string {
+  return resolve(resolve(repoRoot).concat(worktreeBaseSuffix()));
+}
+
 function sanitizeBranchForDir(branch: string): string {
   return branch.replace(/[\/\\:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "");
 }
@@ -423,7 +495,7 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   // Missing entries too: a deleted folder's entry still holds the branch.
   const holder = (await listRegisteredWorktrees(repoRoot)).find((worktree) => worktree.branch === trimmed);
   if (holder) throw new WorktreeBranchInUseError(trimmed, holder.path, holder.missing);
-  const baseDir = `${resolve(repoRoot)}-worktrees`;
+  const baseDir = resolveWorktreeBaseDir(repoRoot);
   const worktreePath = join(baseDir, dirName);
   if (existsSync(worktreePath)) {
     throw new Error(`Directory already exists: ${worktreePath}`);

@@ -30,6 +30,18 @@ export function readImageFile(file: Blob, mimeType: string): Promise<{ data: str
   });
 }
 
+/** Reads each file on its own, in order: one that cannot be read is named in `failed`, the others stay. */
+export async function readImageFiles(files: readonly File[]): Promise<{
+  images: { file: File; data: string; mimeType: string }[];
+  failed: string[];
+}> {
+  const read = await Promise.all(files.map((file) => readImageFile(file, file.type).then((image) => ({ file, ...image }), () => null)));
+  return {
+    images: read.filter((image) => image !== null),
+    failed: files.filter((_, index) => read[index] === null).map((file) => file.name),
+  };
+}
+
 export function imageToDraftImage(image: AttachedImage): ChatDraftImage {
   return { data: image.data, mimeType: image.mimeType };
 }
@@ -72,6 +84,26 @@ export function getUserMessageDraftImages(message: UserMessage): ChatDraftImage[
     const image = inlineImageData(block);
     return image && isBase64ImageWithinLimits(image) ? [image] : [];
   });
+}
+
+// Only hydrate references issued by the upload route, never arbitrary URLs in history.
+export function isUploadUrl(src: string): boolean {
+  return /^\/api\/sessions\/[\w.-]+\/entries\/[\w.-]+\/user-image\?blockIndex=\d+$/.test(src);
+}
+
+export async function restoreHistoryUploads(message: UserMessage, signal: AbortSignal): Promise<UserMessage> {
+  if (typeof message.content === "string") return message;
+  const content = await Promise.all(message.content.map(async block => {
+    if (block.type !== "image" || !("source" in block) || block.source.type !== "url" || typeof block.source.uploadBytes !== "number") return block;
+    const { url, media_type: mime } = block.source;
+    if (!url || !isUploadUrl(url) || !mime) throw new Error("Invalid image reference");
+    const response = await fetch(url, { signal, mode: "same-origin", redirect: "error" });
+    if (!response.ok || response.headers.get("Content-Type")?.split(";")[0] !== mime) throw new Error("Cannot restore image");
+    const image = await readImageFile(await response.blob(), mime);
+    if (!isBase64ImageWithinLimits(image)) throw new Error("Invalid attachment");
+    return { type: "image" as const, ...image };
+  }));
+  return { ...message, content };
 }
 
 export function revokeImagePreview(image: AttachedImage): void {

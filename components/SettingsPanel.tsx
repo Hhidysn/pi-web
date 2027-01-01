@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { dropPageEntries } from "@/lib/back-entries";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTheme } from "@/hooks/useTheme";
@@ -24,6 +26,7 @@ import { NOTICE_SETTING_KEYS, type NoticeSettingKey, type NoticeSettings } from 
 import {
   setLastSettingsSection,
   settingsSectionRequiresProject,
+  type ModelsSettingsTarget,
   type SettingsSection,
 } from "@/lib/settings-navigation";
 import { focusModalPanel, listenForPanelEscape } from "@/lib/stacked-dialog";
@@ -33,6 +36,7 @@ import {
 } from "@/lib/thinking-expansion-preference";
 import { ModelsConfig } from "./ModelsConfig";
 import { setupPushSubscription } from "@/lib/push-client";
+import { setNotificationPreference, useNotificationPreferences } from "@/hooks/useNotificationPreferences";
 import { SkillsConfig } from "./SkillsConfig";
 import { AgentsConfig } from "./AgentsConfig";
 import { PluginsConfig } from "./PluginsConfig";
@@ -40,6 +44,7 @@ import { McpConfig } from "./McpConfig";
 import { ConfigButton, ConfigDetailNavigationContext, ConfigSwitch, type ConfigDetailNavigation } from "./SettingsUi";
 import { FontSettings } from "./FontSettings";
 import { HttpProxyForm } from "./HttpProxyForm";
+import { SettingsSectionIcon } from "./SettingsSectionIcon";
 import { readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
 
@@ -47,6 +52,8 @@ interface Props {
   cwd: string | null;
   sessionId: string | null;
   initialSection: SettingsSection;
+  /** The pane Settings › Models opens on, when `initialSection` is "models". */
+  modelsTarget?: ModelsSettingsTarget | null;
   /** A phone opens on the list of sections instead of `initialSection` (the plain Settings button). */
   openAtHome?: boolean;
   onClose: () => void;
@@ -61,28 +68,6 @@ interface Props {
   onProjectTrustChanged?: (cwd: string, status: ProjectTrustStatus) => void;
 }
 
-export function SettingsSectionIcon({ section, size = 16, strokeWidth = 1.8 }: { section: SettingsSection; size?: number; strokeWidth?: number }) {
-  const common = {
-    width: size,
-    height: size,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": true,
-    className: "settings-section-icon",
-  };
-
-  if (section === "general") return <svg {...common}><path d="M20 7h-9M14 17H5" /><circle cx="7" cy="7" r="3" /><circle cx="17" cy="17" r="3" /></svg>;
-  if (section === "models") return <svg {...common}><rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" /><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3" /></svg>;
-  if (section === "skills") return <svg {...common}><path d="m12 2-10 5 10 5 10-5-10-5Z" /><path d="m2 12 10 5 10-5M2 17l10 5 10-5" /></svg>;
-  if (section === "agents") return <svg {...common} className="settings-section-icon is-agent"><rect x="5" y="7" width="14" height="11" rx="2" /><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" /></svg>;
-  if (section === "mcp") return <svg {...common}><rect x="3" y="3" width="18" height="7" rx="2" /><rect x="3" y="14" width="18" height="7" rx="2" /><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6" /></svg>;
-  return <svg {...common}><path d="M9 7V2M15 7V2M6 13V8a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v5a6 6 0 0 1-12 0ZM12 19v3" /></svg>;
-}
-
 type QueueMode = "one-at-a-time" | "all";
 type QueueModes = { steeringMode: QueueMode; followUpMode: QueueMode };
 const QUEUE_MODE_SETTINGS = [
@@ -92,6 +77,10 @@ const QUEUE_MODE_SETTINGS = [
 const QUEUE_MODES = [
   ["one-at-a-time", "settings.queueModeOneAtATime"],
   ["all", "settings.queueModeAll"],
+] as const;
+const NOTIFICATION_KIND_SWITCHES = [
+  ["turnComplete", "settings.notifyTurnComplete"],
+  ["needsInput", "settings.notifyNeedsInput"],
 ] as const;
 
 function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "sessionId" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
@@ -112,6 +101,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
   const [queueModes, setQueueModes] = useState<QueueModes | null>(null);
   const [queueModesSaving, setQueueModesSaving] = useState(false);
   const [queueModesError, setQueueModesError] = useState<string | null>(null);
+  const notificationPreferences = useNotificationPreferences();
   const [pushRegistering, setPushRegistering] = useState(false);
   const [pushStatus, setPushStatus] = useState<{ kind: "ok" | "error"; message: string } | null>(null);
   const [webAuthEnabled, setWebAuthEnabled] = useState(false);
@@ -277,9 +267,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         ? await Notification.requestPermission()
         : Notification.permission;
       if (permission !== "granted") throw new Error("unsupported or not permitted");
-      const registration = await navigator.serviceWorker.ready.catch(() => null);
-      if (!registration) throw new Error("service worker not ready");
-      const ok = await setupPushSubscription(locale);
+      const ok = await setupPushSubscription(locale, notificationPreferences);
       if (!ok) throw new Error("unsupported or not permitted");
       setPushStatus({ kind: "ok", message: t("settings.pushRegistered") });
     } catch (cause) {
@@ -575,18 +563,47 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
       </section>
 
       <section className="settings-general-section">
-        <h3 className="settings-general-heading">{t("settings.pushPermission")}</h3>
-        <div className="settings-shell-option">
+        <h3 className="settings-general-heading">{t("settings.notifications")}</h3>
+        {/* AppShell follows these: it re-sends the push subscription or removes it (#2165). */}
+        <div className="settings-chat-options">
+          <div className="settings-chat-option settings-chat-switch-option">
+            <span>{t("settings.browserNotifications")}</span>
+            <ConfigSwitch
+              checked={notificationPreferences.enabled}
+              label={t("settings.browserNotifications")}
+              onChange={(on) => {
+                setPushStatus(null);
+                setNotificationPreference("enabled", on);
+              }}
+            />
+          </div>
+          {NOTIFICATION_KIND_SWITCHES.map(([kind, label]) => (
+            <div
+              key={kind}
+              className={`settings-chat-option settings-chat-switch-option is-nested${notificationPreferences.enabled ? "" : " is-disabled"}`}
+            >
+              <span>{t(label)}</span>
+              <ConfigSwitch
+                checked={notificationPreferences[kind]}
+                disabled={!notificationPreferences.enabled}
+                label={t(label)}
+                onChange={(on) => setNotificationPreference(kind, on)}
+              />
+            </div>
+          ))}
+        </div>
+        {/* The Android app has notifications and no push: nothing to register. */}
+        {!(typeof window !== "undefined" && "Notification" in window && !("PushManager" in window)) && <div className="settings-shell-option">
           <span>{t("settings.pushPermissionDescription")}</span>
           <button
             type="button"
             className="config-button config-button-small config-button-secondary"
-            disabled={pushRegistering}
+            disabled={pushRegistering || !notificationPreferences.enabled}
             onClick={() => void registerPush()}
           >
             {pushRegistering ? t("settings.pushRegisterLoading") : t("settings.pushRegister")}
           </button>
-        </div>
+        </div>}
         {pushStatus && (
           <p
             role="status"
@@ -715,7 +732,7 @@ function usePhoneSettingsLevel(isPhone: boolean, openAtHome: boolean) {
   const dropHistory = useCallback(() => {
     const pushed = pushedRef.current;
     pushedRef.current = 0;
-    if (pushed > 0) window.history.go(-pushed);
+    if (pushed > 0) dropPageEntries(pushed);
   }, []);
 
   return { level, levelRef, enter, goUp, dropHistory };
@@ -725,6 +742,7 @@ export function SettingsPanel({
   cwd,
   sessionId,
   initialSection,
+  modelsTarget = null,
   openAtHome = false,
   onClose: closeSettings,
   onSessionReloaded,
@@ -775,6 +793,12 @@ export function SettingsPanel({
     dropHistory();
     closeSettings();
   }, [closeSettings, dropHistory, t]);
+  // The system Back: up a level, as the header's Back, then out of Settings.
+  // Held at every level, so the entries under Settings' own ones stay put.
+  useBackToClose(isPhone, () => {
+    if (phone.level === "home") onClose();
+    else goUpPhoneLevel();
+  });
   const sectionLabel = sections.find((item) => item.id === section)?.label ?? t("settings.title");
   // Named by the detail's active row (ConfigSidebarItem); none until one reports.
   const [detailTitle, setDetailTitle] = useState<string | null>(null);
@@ -934,7 +958,7 @@ export function SettingsPanel({
           )}
           <ConfigDetailNavigationContext.Provider value={detailNavigation}>
           {sectionHost("general", <GeneralSettings sessionId={sessionId} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
-          {sectionHost("models", <ModelsConfig embedded cwd={cwd} onClose={onClose} onDirtyChange={reportModelsDirty} />)}
+          {sectionHost("models", <ModelsConfig embedded cwd={cwd} onClose={onClose} onDirtyChange={reportModelsDirty} initialTarget={initialSection === "models" ? modelsTarget : null} />)}
           {/* Visited sections stay mounted, so the ones whose answer depends on trust take the page's
               status and load again in place when trusting from Settings › MCP changes it. */}
           {cwd && sectionHost("skills", <SkillsConfig embedded key={cwd} cwd={cwd} trust={projectTrust} onClose={onClose} />)}

@@ -4,8 +4,8 @@ import { submitsSlashCommandOnEnter, type SlashCommandPaletteItem } from "./comp
 // What a key pressed in the composer does: the decision alone, made from the key and the
 // composer's state; ChatInput's handleKeyDown carries it out. A popup menu takes its keys
 // first (argument completions, history, slash commands, @ files, # sessions, in that order),
-// then the composer's own: history on ArrowUp in an empty draft, Esc to stop the run, the send
-// shortcut. An IME composition never loses its Enter.
+// then the composer's own: PageUp and PageDown scroll the transcript, history on ArrowUp in an
+// empty draft, Esc to stop the run, the send shortcut. An IME composition never loses its Enter.
 
 /** Enter just after an IME composition ends still belongs to it (Safari sends it after `compositionend`). */
 export const COMPOSITION_END_ENTER_GRACE_MS = 100;
@@ -16,6 +16,8 @@ export interface ComposerKeyEvent {
   altKey: boolean;
   ctrlKey: boolean;
   metaKey: boolean;
+  /** The key that stops the run: Esc, or what pi's `app.interrupt` names (`isInterruptKey()`). */
+  isInterrupt: boolean;
   /** An IME composition is under way (the event's own flag, its keyCode 229, or the composer's). */
   isComposing: boolean;
 }
@@ -30,7 +32,9 @@ export interface ComposerListMenu {
 export interface ComposerKeyState {
   now: number;
   lastCompositionEndAt: number;
+  /** A phone keyboard: its Enter breaks lines, so menus take only the send shortcut. */
   isMobile: boolean;
+  /** The send shortcut in effect (`useEnterSendMode`: a phone without a choice uses Ctrl/Cmd+Enter). */
   enterSendMode: "enter" | "ctrlEnter";
   isStreaming: boolean;
   /** An extension's dialog is open: it hides the menus, which must not take keys then. */
@@ -40,6 +44,10 @@ export interface ComposerKeyState {
   canSteer: boolean;
   canFollowUp: boolean;
   canAbort: boolean;
+  /** A transcript shows above the composer. */
+  canScrollTranscript: boolean;
+  /** Asked only on a page key: a draft taller than its box scrolls by it itself. */
+  draftScrolls: () => boolean;
   /** Asked only on Esc: an argument completion (results shown or a request under way) takes it. */
   argumentCompletionOwnsEscape: () => boolean;
   /** The argument completions shown for the caret where it is now. */
@@ -49,6 +57,8 @@ export interface ComposerKeyState {
   slash: { open: boolean; selected: SlashCommandPaletteItem | undefined };
   at: ComposerListMenu;
   hash: ComposerListMenu;
+  /** An extension's suggested next message shows in the empty draft. */
+  suggestionShown: boolean;
   /** The draft, for an exact slash command's one-Enter send and the empty-draft history key. */
   value: string;
 }
@@ -78,6 +88,11 @@ export type ComposerKeyAction =
   | { type: "selectHash"; index: number }
   | { type: "closeHash" }
   | { type: "applyHash"; index: number }
+  /** A page of the transcript, as pi's fullscreen TUI does while its editor has the keys (#2351). */
+  | { type: "scrollTranscript"; direction: "up" | "down" }
+  /** Tab or the right arrow takes the suggested next message, Esc dismisses it. */
+  | { type: "acceptSuggestion" }
+  | { type: "dismissSuggestion" }
   | { type: "abort" }
   | { type: "send" }
   | { type: "queue"; mode: "steer" | "followup" };
@@ -92,12 +107,12 @@ const SLASH_ARROWS: Readonly<Record<string, SlashDirection>> = {
 export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeyState): ComposerKeyAction {
   const { key, isComposing } = event;
   const enterKey = key === "Enter" && !event.shiftKey;
-  const sendShortcut = state.isMobile || state.enterSendMode === "ctrlEnter"
+  const sendShortcut = state.enterSendMode === "ctrlEnter"
     ? enterKey && (event.ctrlKey || event.metaKey)
     : enterKey;
   // Popup menus and the IME guard take plain Enter in either send mode on a
-  // desktop keyboard. Mobile keyboards insert a line break on Enter, so they
-  // keep using the send shortcut there.
+  // desktop keyboard. On a phone they take the send shortcut: plain Enter
+  // breaks the line there unless Enter is the one that sends.
   const acceptShortcut = state.isMobile ? sendShortcut : enterKey;
   const recentlyComposed = state.now - state.lastCompositionEndAt < COMPOSITION_END_ENTER_GRACE_MS;
 
@@ -134,12 +149,12 @@ export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeySta
     if (accepts && history.items[history.index]) return { type: "applyHistory", index: history.index };
   }
 
-  // The slash menu keeps its keys during a composition too, as it always has.
-  if (state.slash.open && !state.extensionUiOpen) {
-    const direction = SLASH_ARROWS[key];
-    if (direction) return { type: "moveSlash", direction };
-    if (key === "Escape") return { type: "closeSlash" };
+  // A loading menu can be dismissed, but cannot navigate until it has rows.
+  if (state.slash.open && menusTakeKeys) {
     const selected = state.slash.selected;
+    const direction = SLASH_ARROWS[key];
+    if (direction && selected) return { type: "moveSlash", direction };
+    if (key === "Escape") return { type: "closeSlash" };
     if (key === "Tab" && selected) return { type: "applySlash" };
     if (acceptShortcut && selected) {
       return sendShortcut && submitsSlashCommandOnEnter(state.value, selected, state.isStreaming)
@@ -160,19 +175,34 @@ export function composerKeyAction(event: ComposerKeyEvent, state: ComposerKeySta
 
   const { hash } = state;
   if (hash.open && menusTakeKeys) {
-    if (key === "ArrowDown") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, 1) };
-    if (key === "ArrowUp") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, -1) };
     if (key === "Escape") return { type: "closeHash" };
-    if (accepts && hash.items[hash.index]) return { type: "applyHash", index: hash.index };
+    if (hash.items[hash.index]) {
+      if (key === "ArrowDown") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, 1) };
+      if (key === "ArrowUp") return { type: "selectHash", index: cycleListIndex(hash.index, hash.items.length, -1) };
+      if (accepts) return { type: "applyHash", index: hash.index };
+    }
+  }
+
+  if ((key === "PageUp" || key === "PageDown") && !isComposing && state.canScrollTranscript) {
+    const modified = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey;
+    const menuOpen = !state.extensionUiOpen
+      && (argument.items.length > 0 || history.open || state.slash.open || at.open || hash.open);
+    if (modified || menuOpen || state.draftScrolls()) return { type: "native" };
+    return { type: "scrollTranscript", direction: key === "PageUp" ? "up" : "down" };
   }
 
   if (key === "ArrowUp" && !isComposing && !state.isStreaming && history.items.length > 0 && state.value.trim().length === 0) {
     return { type: "openHistory" };
   }
 
+  if (state.suggestionShown && !isComposing && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (key === "Tab" || key === "ArrowRight") return { type: "acceptSuggestion" };
+    if (key === "Escape") return { type: "dismissSuggestion" };
+  }
+
   // Esc stops the agent when no menu or IME composition is active and no
   // extension UI waits on the person.
-  if (key === "Escape" && !isComposing && state.isStreaming && state.canAbort && !state.extensionUiWaiting) {
+  if (event.isInterrupt && !isComposing && state.isStreaming && state.canAbort && !state.extensionUiWaiting) {
     return { type: "abort" };
   }
 

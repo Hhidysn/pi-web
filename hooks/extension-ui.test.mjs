@@ -47,7 +47,7 @@ test("a tool call's web card waits in its card until it falls back to the panel"
   request(custom("tool", { toolCallId: "call-1" }));
   request(custom("game", { placement: "panel" }));
   request(custom("float", { placement: "float" }));
-  assert.deepEqual([...ui().webCardWaits], [["call-1", "tool"]]);
+  assert.deepEqual([...ui().webCardWaits], [["call-1", { requestId: "tool" }]]);
   assert.deepEqual(ui().waitingCustomUis.map((item) => item.id), ["plain", "float"]);
   assert.deepEqual(ui().longLivedCustomUis.map((item) => item.id), ["game"]);
   ui().fallBackWebCard("tool");
@@ -55,6 +55,32 @@ test("a tool call's web card waits in its card until it falls back to the panel"
   assert.deepEqual(ui().waitingCustomUis.map((item) => item.id), ["plain", "tool", "float"]);
   request({ ...custom("plain"), closed: true });
   assert.deepEqual(ui().waitingCustomUis.map((item) => item.id), ["tool", "float"]);
+});
+
+test("a nested call's web card wait carries the tool and arguments it was claimed with", () => {
+  const { ui, request } = setup();
+  const nestedTool = { name: "ask_user", args: { question: "Pick one" } };
+  request(custom("nested", { toolCallId: "call-1/1", nestedTool }));
+  assert.deepEqual(ui().webCardWaits.get("call-1/1"), { requestId: "nested", nestedTool });
+});
+
+test("only a question holds the composer's messages: not a panel a command opened, nor a passive overlay", () => {
+  const { ui, request } = setup();
+  assert.equal(ui().awaitsAnswer, false);
+  request({ ...custom("viewer"), besideRun: true });
+  request({ ...custom("game", { placement: "panel" }), besideRun: true });
+  assert.equal(ui().awaitsAnswer, false);
+  request(custom("tool", { toolCallId: "call-1" }));
+  assert.equal(ui().awaitsAnswer, true, "a tool's web card");
+  ui().fallBackWebCard("tool");
+  assert.equal(ui().awaitsAnswer, true, "and the panel it falls back to");
+  request({ ...custom("tool"), closed: true });
+  assert.equal(ui().awaitsAnswer, false);
+  // A command's own dialog asks as well.
+  request(dialog("d1"));
+  assert.equal(ui().awaitsAnswer, true);
+  ui().removeExtensionDialog("d1");
+  assert.equal(ui().awaitsAnswer, false);
 });
 
 test("a reconnect keeps only the requests the server still holds and renews the cards", () => {
@@ -97,4 +123,27 @@ test("a state's statuses and widgets replace what is shown; an absent field leav
   assert.deepEqual(ui().extensionWidgets, []);
   ui().applyExtensionDisplays(undefined);
   assert.deepEqual(ui().extensionStatuses, []);
+});
+
+test("a reconnect sends the footer's columns again, for a runtime that started over at 92", async () => {
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ success: true, data: null }));
+  };
+  try {
+    const { ui } = setup();
+    // No footer reported yet: a connect sends nothing.
+    ui().extensionUiConnected([]);
+    await ui().resizeExtensionFooter(44);
+    ui().extensionUiConnected([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(sent, [
+      { type: "extension_footer_resize", columns: 44 },
+      { type: "extension_footer_resize", columns: 44 },
+    ]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

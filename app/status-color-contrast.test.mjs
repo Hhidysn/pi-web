@@ -107,6 +107,53 @@ for (const theme of [...LIGHT_THEMES, ...DARK_THEMES]) {
   });
 }
 
+/** A mark's background, `color-mix(in srgb, var(--x) N%, transparent)`, as a translucent color. */
+function markColor(selector, variables) {
+  const rule = RULES.find((candidate) => candidate.selectors.includes(selector));
+  assert.ok(rule, selector);
+  const [, name, percent] = /background-color:\s*color-mix\(in srgb, var\(--([\w-]+)\) ([\d.]+)%, transparent\)/.exec(rule.body);
+  const color = parseColor(variables[name]);
+  return { rgb: color.rgb, alpha: color.alpha * Number(percent) / 100 };
+}
+
+// A changed word is marked by a stronger tint over its line's own: the line's text must still read
+// on it, and the mark must be told from the line around it.
+for (const theme of [...LIGHT_THEMES, ...DARK_THEMES]) {
+  test(`${theme}: a diff line's changed words stand out and their text meets WCAG AA`, () => {
+    const variables = themeVariables(theme);
+    const text = parseColor(variables.text).rgb;
+    for (const [selector, tint] of [[".diff-word-added", "diff-added-bg"], [".diff-word-removed", "diff-removed-bg"]]) {
+      for (const surface of SURFACES) {
+        const line = over(parseColor(variables[tint]), parseColor(variables[surface]).rgb);
+        const marked = over(markColor(selector, variables), line);
+        const ratio = contrast(text, marked);
+        assert.ok(ratio >= 4.5, `--text on ${selector} over --${tint} over --${surface}: ${ratio.toFixed(2)}:1`);
+        const step = contrast(marked, line);
+        assert.ok(step >= 1.15, `${selector} against its line over --${surface}: ${step.toFixed(2)}:1`);
+      }
+    }
+  });
+}
+
+// The selected session row is marked by its fill alone (no accent bar), so a light theme's is
+// a step past --bg-selected; its title, its time and a run's spinner must still read on it.
+for (const theme of [...LIGHT_THEMES, ...DARK_THEMES]) {
+  test(`${theme}: the selected session row stands out and its text meets WCAG AA`, () => {
+    const variables = themeVariables(theme);
+    const resolve = (name) => {
+      const reference = /^var\(--([\w-]+)\)$/.exec(variables[name]);
+      return reference ? resolve(reference[1]) : parseColor(variables[name]).rgb;
+    };
+    const fill = resolve("bg-selected-row");
+    for (const text of ["text", "text-muted", "text-dim", "accent"]) {
+      const ratio = contrast(resolve(text), fill);
+      assert.ok(ratio >= 4.5, `--${text} on --bg-selected-row: ${ratio.toFixed(2)}:1`);
+    }
+    const panel = resolve("bg-panel");
+    assert.ok(contrast(fill, panel) > contrast(resolve("bg-hover"), panel), "the selected row must stand out more than a hovered one");
+  });
+}
+
 // The tokens only help where they are used: status text, an icon's stroke and a border take
 // them, never a literal red, amber or green, which reads on one background and not another
 // (a light green on white is 1.7:1). Backgrounds keep their own colors: white text sits on a

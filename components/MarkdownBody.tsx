@@ -4,17 +4,25 @@ import { createContext, Fragment, memo, useContext, useMemo, useState, type Comp
 import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown";
 import type { Element, Root } from "hast";
 import { useI18n } from "@/hooks/useI18n";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
+import { getFileApiUrl } from "@/hooks/useFileWatch";
 import { copyText } from "@/lib/clipboard";
 import { resolveLocalFileHref, resolveLocalFileLink, shouldOpenLocalFileInApp, type FileLinkTarget } from "@/lib/file-links";
-import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownDocumentRehypePlugins, markdownRehypePlugins, markdownRemarkPlugins, markdownTextLayoutRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, normalizeDisplayMath } from "@/lib/markdown";
 import { parseFenceBlock, splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import { isPlantUmlLang } from "@/lib/plantuml";
+import { parseUnifiedPatch } from "@/lib/patch";
 import { ImagePreview } from "./ImagePreview";
-import { MermaidBlock, CodeBlock } from "./MermaidBlock";
+import { MermaidBlock, CodeBlock, PreviewFrame } from "./MermaidBlock";
 import { PlantUmlBlock } from "./PlantUmlBlock";
 import { SvgBlock } from "./SvgBlock";
+import { SplitPatchView } from "./MessageView";
+
+/** True when the fence really holds a unified patch, not prose tagged as diff. */
+function isUnifiedPatch(text: string): boolean {
+  return parseUnifiedPatch(text) !== null;
+}
 
 const MarkdownLinkContext = createContext(false);
 
@@ -23,6 +31,8 @@ interface MarkdownBodyProps {
   className?: string;
   isStreaming?: boolean;
   cwd?: string;
+  /** The session whose transcript holds this Markdown: local media outside the allowed roots authorize through it. */
+  sessionId?: string | null;
   onOpenFile?: (filePath: string, target?: FileLinkTarget) => void;
   /** A document reader's own links: relative paths and `#headings` stay in the reader. */
   onNavigateLink?: (href: string) => void;
@@ -36,14 +46,15 @@ function MarkdownImage({
   src,
   alt,
   cwd,
+  sessionId,
   ...props
-}: ComponentProps<"img"> & ExtraProps & { cwd?: string }) {
+}: ComponentProps<"img"> & ExtraProps & { cwd?: string; sessionId?: string | null }) {
   const insideLink = useContext(MarkdownLinkContext);
   delete props.node;
   const href = typeof src === "string" ? src : undefined;
   const filePath = href ? resolveLocalFileHref(href, cwd) : null;
   const mediaSrc = filePath
-    ? `/api/files/${encodeFilePathForApi(filePath)}?type=read`
+    ? getFileApiUrl(filePath, "read", sessionId)
     : href;
   // `![](take.wav)` is how a model shows a sound or clip it made, and an <img>
   // cannot play it. The file API already streams both with range requests.
@@ -63,6 +74,33 @@ function MarkdownImage({
     <ImagePreview src={mediaSrc} alt={alt ?? ""} className="markdown-image">
       {image}
     </ImagePreview>
+  );
+}
+
+/**
+ * A diff fence drawn as a patch, in a code block's frame: its language and a
+ * Copy button for the fence's text, which the columns cannot be selected as.
+ */
+function PatchFence({ lang, code }: { lang: string; code: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    copyText(code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }, () => {});
+  };
+  return (
+    <PreviewFrame
+      lang={lang}
+      actions={(
+        <button type="button" onClick={copy} className="markdown-code-action">
+          {copied ? t("i18n.copied") : t("i18n.copy")}
+        </button>
+      )}
+    >
+      <SplitPatchView text={code} noToolHeader />
+    </PreviewFrame>
   );
 }
 
@@ -137,10 +175,11 @@ interface MarkdownBlockProps {
 
 /** One parse; skipped while its text and renderers stay the same. */
 const MarkdownBlock = memo(function MarkdownBlock({ markdown, remarkPlugins, urlTransform, rehypePlugins, components }: MarkdownBlockProps) {
+  const mathPlugins = useLazyMarkdownPlugins(rehypePlugins);
   return (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
+      rehypePlugins={mathPlugins}
       urlTransform={urlTransform}
       components={components}
     >
@@ -149,15 +188,27 @@ const MarkdownBlock = memo(function MarkdownBlock({ markdown, remarkPlugins, url
   );
 });
 
-/** A fenced block: a diagram's block for mermaid, svg and plantuml, else a code block. */
-function renderFence(lang: string, code: string, isStreaming: boolean | undefined) {
-  if (lang === "mermaid") return <MermaidBlock code={code} isStreaming={isStreaming} defaultPreview />;
-  if (lang === "svg") return <SvgBlock code={code} isStreaming={isStreaming} />;
-  if (isPlantUmlLang(lang)) return <PlantUmlBlock code={code} lang={lang} isStreaming={isStreaming} />;
+/**
+ * A fenced block: a diagram's block for mermaid, svg and plantuml, a patch view for a diff, else a
+ * code block. `fenceStreaming`: the fence may still grow (no closing line yet, or a streaming block
+ * that is not the fence alone).
+ */
+function renderFence(lang: string, code: string, isStreaming: boolean | undefined, fenceStreaming = isStreaming) {
+  if (lang === "mermaid") return <MermaidBlock code={code} isStreaming={fenceStreaming} defaultPreview />;
+  if (lang === "svg") return <SvgBlock code={code} isStreaming={fenceStreaming} />;
+  if (isPlantUmlLang(lang)) return <PlantUmlBlock code={code} lang={lang} isStreaming={fenceStreaming} />;
+  // A unified patch in a reply gets the view an applied edit gets, so an
+  // answer can show a diff instead of describing it. A fence the patch
+  // parser rejects (prose tagged as diff) stays a code block, and so does one
+  // that may still grow, as a diagram keeps its source: a half-written patch
+  // would jump between the two views.
+  if ((lang === "diff" || lang === "patch") && !fenceStreaming && isUnifiedPatch(code)) {
+    return <PatchFence lang={lang} code={code} />;
+  }
   return <CodeBlock code={code} lang={lang} isStreaming={isStreaming} />;
 }
 
-export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, cwd, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
+export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, cwd, sessionId, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
   // A streaming reply grows by a few characters per chunk; parsing all of it
   // each time made a long reply quadratic. Its finished blocks keep their
@@ -239,7 +290,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       );
     },
     img(props) {
-      return <MarkdownImage cwd={cwd} {...props} />;
+      return <MarkdownImage cwd={cwd} sessionId={sessionId} {...props} />;
     },
     ol({ node, start, style, ...props }) {
       // An outside marker wider than the list's start padding is clipped by
@@ -263,16 +314,17 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
         </div>
       );
     },
-  }), [cwd, isStreaming, onOpenFile, onNavigateLink]);
+  }), [cwd, isStreaming, sessionId, onOpenFile, onNavigateLink]);
 
   return (
     <div className={["markdown-body", "markdown-bidi", className].filter(Boolean).join(" ")}>
       {blocks.map((block, index) => {
         // While streaming, a block that is only a code fence skips the markdown
         // parser: a long fence grows every chunk, and parsing all of it again
-        // each time was most of a streamed reply's work.
+        // each time was most of a streamed reply's work. A closed diagram fence
+        // previews straight away while code blocks keep skipping Prism (#433).
         const fence = isStreaming ? parseFenceBlock(block) : null;
-        if (fence) return <Fragment key={index}>{renderFence(fence.lang, fence.code, true)}</Fragment>;
+        if (fence) return <Fragment key={index}>{renderFence(fence.lang, fence.code, true, !fence.closed)}</Fragment>;
         return (
         <MarkdownBlock
           key={index}

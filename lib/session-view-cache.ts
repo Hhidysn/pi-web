@@ -11,10 +11,12 @@
 //   active leaf, pagination cursor, summary tree, and display stats. Never
 //   streaming state, queued messages, run state, or SSE objects.
 
-import type { AgentMessage } from "./types";
+import type { AgentMessage, SessionInfo } from "./types";
 
 export interface SessionViewSnapshot {
 	sessionId: string;
+	/** A panel opened by id can use the row that came with the read. */
+	info?: SessionInfo;
 	/** Opaque server revision the snapshot was validated against. */
 	revision: string;
 	messages: AgentMessage[];
@@ -27,6 +29,8 @@ export interface SessionViewSnapshot {
 	turnsBefore: number;
 	/** Summary-format branch tree (no bodies) when the server sent one. */
 	summaryTree?: unknown;
+	/** pi's entry labels, by the id of the entry each marks, when the session has any. */
+	labels?: Record<string, string>;
 	thinkingLevel: string;
 	model: { provider: string; modelId: string } | null;
 	stats?: unknown;
@@ -136,6 +140,25 @@ export function snapshotCoversLoadedEntries(
 	if (loadedEntryIds.length === 0) return true;
 	const known = new Set([...snapshot.entryIds, ...snapshot.loadedEntryIds]);
 	return loadedEntryIds.every((id) => known.has(id));
+}
+
+/**
+ * A running session's window grows by every step the chat watched, and on
+ * return a read replaces it (the run moved the revision) unless the reader is
+ * further up. Past three reads' worth (50 user/assistant messages each) it is
+ * not cached: restoring it rendered thousands of steps only to swap them for
+ * the read's last page.
+ */
+const RUNNING_WINDOW_MAX_MESSAGES = 150;
+
+/** Whether a running session's window is too wide to cache: user/assistant messages, as a read's `tail` counts them. */
+export function runningWindowTooWide(messages: AgentMessage[]): boolean {
+	let counted = 0;
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "assistant") continue;
+		if (++counted > RUNNING_WINDOW_MAX_MESSAGES) return true;
+	}
+	return false;
 }
 
 /** Test seam: drop all module state. */

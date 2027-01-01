@@ -1,7 +1,9 @@
 # Workspace Terminals
 
 The Explorer terminal action opens or focuses a terminal for its selected cwd
-in the right panel's existing tab bar. Each terminal tab keeps the cwd it was
+in the right panel's existing tab bar. The + in a terminal's header opens
+another shell in the same cwd, in a tab of its own labelled "name (2)",
+"name (3)" and so on. Each terminal tab keeps the cwd and number it was
 created with. Files still mount only their active viewer; terminal panels stay
 mounted behind inactive tabs, hidden panels, and session or project switches.
 
@@ -16,6 +18,22 @@ mounted behind inactive tabs, hidden panels, and session or project switches.
 - A new PTY gets a 120-second connection lease. Subscribing cancels expiry;
   the last subscriber leaving starts a new 120-second grace period. This also
   collects creations that never establish their initial connection.
+- When the grace period ends, a shell that is still running a program in the
+  foreground is kept, so a dev server or a build outlives a page that lost its
+  connection (a locked phone, a laptop that slept) or was closed. It is looked
+  at again every 120 seconds and expires at the first check that finds the
+  shell back at its prompt. The check reads the terminal's foreground process
+  group, which is the shell's own at a prompt: Linux reads field 8 (`tpgid`)
+  of `/proc/<pid>/stat`; macOS runs `ps -o tpgid=`. Windows has no check, so a
+  terminal there expires at the end of the grace period whatever runs in it.
+- Only a foreground program keeps a terminal. A background job (`npm run dev &`)
+  or a stopped one (Ctrl+Z) does not: it goes with its shell when the
+  grace period ends, as before. The shell's child processes are not counted because some
+  prompt themes keep a helper running beside an idle prompt (powerlevel10k's
+  gitstatusd, zsh-async workers), and such a shell would never expire.
+- A closed tab's terminal IDs were in that tab's `sessionStorage`, so no other
+  tab reattaches to its terminal; the program runs until it ends or Pi Web
+  stops.
 - Hiding a panel, switching tabs, and unmounting a component only disconnect
   clients. Explicitly terminating a tab waits for creation and in-flight input
   before deleting the PTY. Restart waits for termination before creating a new
@@ -24,6 +42,16 @@ mounted behind inactive tabs, hidden panels, and session or project switches.
   the browser. Unobserved server records expire after the same grace period.
 - Explicit termination and expiry signal the shell, escalating to SIGKILL after
   two seconds if it ignores SIGHUP. Server shutdown force-kills shells immediately.
+
+## Input
+
+The terminal is an xterm.js that never turns on `screenReaderMode`. That mode
+makes xterm drop text an IME commits as `insertText` (xtermjs/xterm.js#3679),
+and a Chinese IME types its punctuation that way — no composition, so nothing
+else carries the character and `，。！？` never reach the shell. Characters typed
+through a composition arrive with the mode on as well; xterm's remaining IME
+defects are its own (#5835, #6049, #6259). Turn the mode back on when xterm fixes
+#5835 and #6354, and re-check punctuation with a Chinese IME first.
 
 ## Transport
 
@@ -45,11 +73,16 @@ connection to a shell the panel just created is the exception: no page has
 answered that output yet, and a shell such as fish 4.1+ waits at startup for
 the device attributes.
 
-Input and resizes are serialized. Pending adjacent input is batched so remote
-connections do not require one round trip per keystroke; large pastes are split
-without splitting Unicode characters. Failed input is not retried because its
-delivery may be ambiguous. Reconnect attaches to the same process with a fresh
-writer; restart explicitly replaces the process.
+Input goes out in up to three requests at once, numbered, and the server types
+them in that order whichever arrives first; keys typed while all three are out
+go together in the next. So a key does not wait a round trip for the one before
+it. With many Pi Web tabs open over HTTP/1.1 the browser has fewer connections
+left, and fewer requests go out at once. Input that waits 10 seconds for a missing request is refused with all that
+follows it, never typed without it. Resizes go beside the input, only the newest
+waiting. Large pastes are split without splitting Unicode characters. Failed
+input is not retried because its delivery may be ambiguous. Reconnect
+attaches to the same process with a fresh writer; restart explicitly replaces
+the process.
 
 `bin/prepare-terminal.js` repairs node-pty 1.1.0's macOS spawn-helper executable
 bits during installation, including published/npm-installed Pi Web packages.

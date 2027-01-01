@@ -1,3 +1,4 @@
+import { changedWords, type WordRange } from "./changed-words";
 import type { Translate } from "./i18n/types";
 
 export type SplitDiffCellType = "context" | "removed" | "added" | "empty";
@@ -6,6 +7,8 @@ export interface SplitDiffCell {
   lineNo: number | null;
   text: string;
   type: SplitDiffCellType;
+  /** The words that changed, on a removed or added line paired with one other (`markChangedWords()`). */
+  changed?: WordRange[];
 }
 
 export type SplitDiffRow =
@@ -46,6 +49,8 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
   let removed: PendingChangeLine[] = [];
   let added: PendingChangeLine[] = [];
   let changeMarkers: string[] = [];
+  // Files that had an @@ header: lines before any carry no numbers of their own.
+  const numbered = new Set<SplitDiffFile>();
 
   const emptyCell = (): SplitDiffCell => ({ lineNo: null, text: "", type: "empty" });
   const flushChanges = () => {
@@ -71,20 +76,21 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     changeMarkers = [];
   };
 
-  for (const line of text.split(/\r?\n/)) {
+  // Without the line break that ends the patch, so the empty string after it is no line.
+  for (const line of text.replace(/\r?\n$/, "").split(/\r?\n/)) {
     const insideHunk = hunkOldRemaining > 0 || hunkNewRemaining > 0;
 
     // File headers only appear between hunks, never inside a hunk body.
     if (!insideHunk) {
       if (line.startsWith("--- ")) {
         flushChanges();
-        pendingOldPath = cleanPatchPath(line.slice(4));
+        pendingOldPath = cleanPatchPath(line.slice(4), "a/");
         continue;
       }
 
       if (line.startsWith("+++ ")) {
         flushChanges();
-        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4)), rows: [] };
+        current = { oldPath: pendingOldPath, newPath: cleanPatchPath(line.slice(4), "b/"), rows: [] };
         files.push(current);
         prevHunkEnd = null;
         continue;
@@ -98,6 +104,7 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
         files.push(current);
       }
       flushChanges();
+      numbered.add(current);
       oldLineNo = Number(hunk[1]);
       newLineNo = Number(hunk[3]);
       hunkOldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2]);
@@ -128,7 +135,11 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
     const prefix = line[0];
     const content = line.slice(1);
 
-    if (prefix === " ") {
+    // A blank context line may come without its leading space: Git leaves it out
+    // under `diff.suppressBlankEmpty`, as does anything that trims line ends.
+    const blankContext = line === "" && hunkOldRemaining > 0 && hunkNewRemaining > 0;
+
+    if (prefix === " " || blankContext) {
       flushChanges();
       current.rows.push({
         type: "line",
@@ -151,8 +162,52 @@ export function parseUnifiedPatch(text: string): SplitDiffFile[] | null {
 
   flushChanges();
 
+  // A patch written without @@ headers ("--- a/x", "+++ b/x", then -/+ lines)
+  // gives no line numbers; counting from 0 would show made-up ones.
+  for (const file of files) {
+    if (numbered.has(file)) continue;
+    for (const row of file.rows) {
+      if (row.type !== "line") continue;
+      row.left.lineNo = null;
+      row.right.lineNo = null;
+    }
+  }
+
   const parsed = files.filter((file) => file.rows.some((row) => row.type === "line"));
   return parsed.length > 0 ? parsed : null;
+}
+
+/**
+ * Whether every line of a patch is on one side: a file created or deleted
+ * whole. An edit keeps unchanged lines on both sides, even one that only adds.
+ */
+export function isOneSidedPatch(patch: string): boolean {
+  const rows = (parseUnifiedPatch(patch) ?? []).flatMap((file) => file.rows)
+    .filter((row): row is Extract<SplitDiffRow, { type: "line" }> => row.type === "line");
+  return rows.length > 0
+    && (rows.every((row) => row.left.type === "empty") || rows.every((row) => row.right.type === "empty"));
+}
+
+type SplitDiffLineRow = Extract<SplitDiffRow, { type: "line" }>;
+
+function isChangeRow(row: SplitDiffRow | undefined): row is SplitDiffLineRow {
+  return row?.type === "line" && (row.left.type !== "context" || row.right.type !== "context");
+}
+
+/**
+ * The rows with the changed words of each lone pair marked, as pi's TUI marks them: only where
+ * exactly one removed line is followed by exactly one added line. In a larger block the n-th
+ * removed line need not be the one the n-th added line replaced. Run on rows about to be shown,
+ * never on a folded card's.
+ */
+export function markChangedWords(rows: SplitDiffRow[]): SplitDiffRow[] {
+  return rows.map((row, index) => {
+    if (row.type !== "line" || row.left.type !== "removed" || row.right.type !== "added") return row;
+    if (isChangeRow(rows[index - 1]) || isChangeRow(rows[index + 1])) return row;
+    const words = changedWords(row.left.text, row.right.text);
+    if (!words) return row;
+    return { ...row, left: { ...row.left, changed: words.removed }, right: { ...row.right, changed: words.added } };
+  });
 }
 
 /** One line of a single-column diff: old and new numbering, whichever applies. */
@@ -161,6 +216,7 @@ export interface UnifiedDiffLine {
   text: string;
   oldLineNo: number | null;
   newLineNo: number | null;
+  changed?: WordRange[];
 }
 
 /**
@@ -187,10 +243,10 @@ export function unifiedDiffLines(file: SplitDiffFile): Array<UnifiedDiffLine | S
       continue;
     }
     if (row.left.type !== "empty") {
-      lines.push({ type: "removed", text: row.left.text, oldLineNo: row.left.lineNo, newLineNo: null });
+      lines.push({ type: "removed", text: row.left.text, oldLineNo: row.left.lineNo, newLineNo: null, ...(row.left.changed && { changed: row.left.changed }) });
     }
     if (row.right.type !== "empty") {
-      lines.push({ type: "added", text: row.right.text, oldLineNo: null, newLineNo: row.right.lineNo });
+      lines.push({ type: "added", text: row.right.text, oldLineNo: null, newLineNo: row.right.lineNo, ...(row.right.changed && { changed: row.right.changed }) });
     }
   }
   return lines;
@@ -201,6 +257,30 @@ export function diffGapLabel(count: number, t: Translate): string {
   return count === 1 ? t("diff.unchangedLine") : t("diff.unchangedLines", { count });
 }
 
-function cleanPatchPath(path: string): string {
-  return path.split("\t")[0].trim();
+const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+// Git's core.quotePath and GNU diff -u wrap paths with non-ASCII bytes, quotes,
+// backslashes or control characters in "..." with C escapes and octal UTF-8 bytes.
+function unquotePatchPath(raw: string): string | null {
+  const quoted = raw.match(/^\s*"((?:[^"\\]|\\.)*)"(?:\t.*|\s*)$/)?.[1];
+  if (quoted === undefined) return null;
+  const bytes: number[] = [];
+  for (const [, octal, escaped, text] of quoted.matchAll(/\\([0-3][0-7]{2})|\\(.)|([^\\]+)/gu)) {
+    if (octal) bytes.push(Number.parseInt(octal, 8));
+    else if (escaped && escaped in C_ESCAPES) bytes.push(C_ESCAPES[escaped]);
+    else bytes.push(...utf8Encoder.encode(escaped ?? text));
+  }
+  return utf8Decoder.decode(Uint8Array.from(bytes));
+}
+
+// /dev/null has no file on that side: the path is left out, as apply_patch
+// previews leave out an added file's old path and a deleted file's new path.
+// gitPrefix is git's a/ (old side) or b/ (new side), not part of the path.
+function cleanPatchPath(path: string, gitPrefix: "a/" | "b/"): string | undefined {
+  const cleaned = unquotePatchPath(path) ?? path.split("\t")[0].trim();
+  if (cleaned === "/dev/null") return undefined;
+  return cleaned.startsWith(gitPrefix) ? cleaned.slice(gitPrefix.length) : cleaned;
 }

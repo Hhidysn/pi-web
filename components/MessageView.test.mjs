@@ -16,6 +16,7 @@ const {
   MessageView,
   PatchDiffFiles,
   ThinkingBlock,
+  customMessagePreview,
   formatToolDuration,
   getModelDisplayName,
   getTokenEstimateText,
@@ -23,17 +24,18 @@ const {
   readImageUnsupportedModel,
   replaceUserMessageText,
 } = await jiti.import("./MessageView.tsx");
+const { ContextWindowContext } = await jiti.import("./context-window.ts");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { splitFinalAssistantBlocks } = await jiti.import("@/lib/message-display");
 const { clearExpandedToolCalls, setToolCallExpanded } = await jiti.import("@/lib/tool-call-expansion");
 const { parseUnifiedPatch } = await jiti.import("@/lib/patch");
 
-function renderMessage(message, props = {}) {
+function renderMessage(message, props = {}, contextWindow) {
   return renderToStaticMarkup(
     React.createElement(
       I18nProvider,
       null,
-      React.createElement(MessageView, { message, ...props }),
+      React.createElement(ContextWindowContext.Provider, { value: contextWindow }, React.createElement(MessageView, { message, ...props })),
     ),
   );
 }
@@ -69,6 +71,16 @@ test("a prompt sent during the run offers New session from the entry the wrapper
   assert.ok(!without.includes('title="New session — creates an independent copy from here"'));
   const message = { role: "user", content: "Hi", timestamp: 1 };
   assert.equal(MessageView.compare({ message, onFork: props.onFork }, { message, ...props, onEditContent: undefined }), false);
+});
+
+test("markdown media in messages carries the session id for local files outside the allowed roots", () => {
+  const sessionId = "01a2c0cd-bc59-7230-88b7-dd75a3f59e93";
+  const markdown = "![ide](/tmp/abm-78022-76006-ide/ide-01.png)";
+  const expected = `/api/files/tmp/abm-78022-76006-ide/ide-01.png?type=read&amp;sessionId=${sessionId}`;
+  const assistant = renderMessage({ role: "assistant", content: [{ type: "text", text: markdown }] }, { sessionId, cwd: "/work/project" });
+  assert.ok(assistant.includes(`src="${expected}"`));
+  const user = renderMessage({ role: "user", content: markdown }, { sessionId, cwd: "/work/project" });
+  assert.ok(user.includes(`src="${expected}"`));
 });
 
 test("streaming headers preserve counts and speed without showing empty metrics", () => {
@@ -165,14 +177,14 @@ test("renders long expanded thinking in pieces and short thinking as one text no
       null,
       React.createElement(ThinkingBlock, { block: { type: "thinking", thinking }, blockIndex: 0 }),
     ));
-    return html.match(/overflow-wrap:anywhere">([\s\S]*)<\/div><\/div>$/)[1];
+    return html.match(/overflow-wrap:anywhere[^"]*">([\s\S]*)<\/div><\/div>$/)[1];
   };
   const piecesOf = (thinking) => {
     const content = contentOf(thinking);
-    const pieces = [...content.matchAll(/<div>([^<]*)<\/div>/g)].map((match) => match[1]);
-    assert.equal(pieces.map((piece) => `<div>${piece}</div>`).join(""), content);
-    assert.ok(pieces.length > 1);
-    return pieces;
+    const matches = [...content.matchAll(/<div style="[^"]*">([^<]*)<\/div>/g)];
+    assert.equal(matches.map((match) => match[0]).join(""), content);
+    assert.ok(matches.length > 1);
+    return matches.map((match) => match[1]);
   };
   try {
     assert.equal(contentOf("First <b>line</b>\n\nSecond line."), "First &lt;b&gt;line&lt;/b&gt;\n\nSecond line.");
@@ -420,6 +432,22 @@ test("a pending edit previews its edits as a diff until the result's diff replac
   assert.ok(!error.includes("const a = 2;"));
 });
 
+test("a tool card stays neutral until its call has a final result, as pi's TUI pending box (#2062)", () => {
+  const block = { type: "toolCall", toolCallId: "call-bash-state", toolName: "bash", input: { command: "sleep 5" } };
+  const message = { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] };
+  const stateOf = (props) => renderMessage(message, props).match(/data-tool-state="(\w+)"/)?.[1];
+  const output = (isError) => ({ role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [{ type: "text", text: "out" }], isError });
+
+  assert.equal(stateOf({ toolResults: new Map() }), "pending", "no result yet");
+  // A shell's live output arrives as a partial result while its clock still ticks.
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { startedAt: 0 }]]) }), "pending");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { durationMs: 5000 }]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(true)]]) }), "error");
+  // pi runs none of an aborted message's calls: no result will come, so it is not "running".
+  assert.equal(stateOf({ toolResults: new Map(), message: { ...message, stopReason: "aborted", errorMessage: "stop" } }), "done");
+});
+
 test("an edit in an aborted or failed message gets no preview: pi never runs it", (t) => {
   for (const stopReason of ["aborted", "error"]) {
     const block = {
@@ -641,6 +669,55 @@ test("offers compaction on an unanswered truncation and keeps its error with the
   assert.equal(compacted, 0);
 });
 
+test("a reply that thought its whole output away with room in the window is not told to compact", () => {
+  // The numbers of #2530, then the same session's next turn, which pi had clamped.
+  const render = (usage, contextWindow, props = { onCompact: () => {} }) => renderMessage({
+    role: "assistant",
+    provider: "vllm",
+    model: "reasoner",
+    content: [{ type: "thinking", thinking: "Loop" }],
+    stopReason: "length",
+    usage: { cacheRead: 0, cacheWrite: 0, cost: {}, ...usage },
+  }, props, contextWindow);
+
+  const roomy = render({ input: 236_000, output: 384_000, reasoning: 384_000 }, 1_000_000);
+  assert.match(roomy, /lower the thinking level/i);
+  assert.doesNotMatch(roomy, /compact/i);
+  // An older turn has no button; its notice says the same.
+  assert.equal(render({ input: 236_000, output: 384_000, reasoning: 384_000 }, 1_000_000, {}), roomy);
+
+  const full = render({ input: 650_000, output: 298_352, reasoning: 298_352 }, 1_000_000);
+  assert.match(full, /nearly full context/i);
+  assert.match(full, /Compact context/);
+
+  // No runtime yet, so no window to compare with.
+  assert.match(render({ input: 236_000, output: 384_000, reasoning: 384_000 }), /Compact context/);
+});
+
+test("the Compact context button does not hand its click event to the compaction", () => {
+  // onClick={onCompact} passed the React click event as the compaction's
+  // instructions. The event is not JSON-serializable, so the POST failed with
+  // "Converting circular structure to JSON" and nothing was compacted.
+  const source = ts.createSourceFile("MessageView.tsx", readFileSync(new URL("./MessageView.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const buttons = [];
+  (function visit(node) {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === "button"
+      && node.getText(source).includes("chat.compactContext")) {
+      buttons.push(node);
+    }
+    ts.forEachChild(node, visit);
+  })(source);
+  assert.equal(buttons.length, 1, "the truncation notice keeps one Compact context button");
+  const onClick = buttons[0].openingElement.attributes.properties
+    .filter(ts.isJsxAttribute)
+    .find((attribute) => attribute.name.getText(source) === "onClick");
+  assert.ok(
+    onClick?.initializer && ts.isJsxExpression(onClick.initializer)
+      && onClick.initializer.expression && ts.isArrowFunction(onClick.initializer.expression),
+    "the Compact context button must call the compaction without its click event",
+  );
+});
+
 test("renders partial assistant content before the provider error", () => {
   const html = renderMessage({
     role: "assistant",
@@ -850,6 +927,34 @@ test("marks apply_patch returned failures as errors even when isError is unset",
   assert.doesNotMatch(html, /border:1px solid rgba\(34,197,94,0\.25\)/);
 });
 
+test("labels the missing old side of a file an apply_patch adds", () => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "call-patch-2",
+    toolName: "apply_patch",
+    input: {
+      input: "*** Begin Patch\n*** Add File: src/new.ts\n+fresh\n*** Update File: src/kept.ts\n-old\n+new\n*** End Patch",
+    },
+  };
+  clearExpandedToolCalls();
+  setToolCallExpanded(block.toolCallId, true);
+  try {
+    const html = renderMessage({
+      role: "assistant",
+      provider: "openai",
+      model: "gpt-test",
+      content: [block],
+    });
+
+    assert.match(html, /title="New file"/);
+    assert.match(html, /title="src\/new\.ts"/);
+    assert.equal(html.split('title="src/kept.ts"').length - 1, 2, "the updated file names both columns");
+    assert.doesNotMatch(html, /title="Before"|title="After"/);
+  } finally {
+    clearExpandedToolCalls();
+  }
+});
+
 test("collapses a displayed custom message from its header alone", () => {
   const custom = (props) => renderMessage({
     role: "custom",
@@ -880,6 +985,50 @@ test("collapses a displayed custom message from its header alone", () => {
   );
 });
 
+test("shows the applied diff in two columns only when the tool call is expanded", (t) => {
+  const block = {
+    type: "toolCall",
+    toolCallId: "call-edit-1",
+    toolName: "edit",
+    input: { path: "/tmp/file.txt", edits: [{ oldText: "two", newText: "TWO" }] },
+  };
+  const result = {
+    role: "toolResult",
+    toolCallId: block.toolCallId,
+    content: [{ type: "text", text: "ok" }],
+    details: {
+      patch: [
+        "--- /tmp/file.txt",
+        "+++ /tmp/file.txt",
+        "@@ -1,2 +1,2 @@",
+        " one",
+        "-two",
+        "+TWO",
+      ].join("\n"),
+    },
+  };
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const render = () => renderMessage({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-test",
+    content: [block],
+  }, { toolResults: new Map([[block.toolCallId, result]]) });
+
+  const collapsed = render();
+  assert.match(collapsed, /file\.txt/);
+  assert.doesNotMatch(collapsed, />two<|>TWO</);
+
+  setToolCallExpanded(block.toolCallId, true);
+  const html = render();
+  // The diff stands in for the input, which is the same change.
+  assert.doesNotMatch(html, /oldText/);
+  assert.match(html, /var\(--danger\)/);
+  assert.match(html, /var\(--success\)/);
+  assert.match(html, />two</);
+  assert.match(html, />TWO</);
+});
+
 test("renders custom-message images as buttons that open a larger preview", () => {
   const html = renderMessage({
     role: "custom",
@@ -892,7 +1041,7 @@ test("renders custom-message images as buttons that open a larger preview", () =
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
 });
 
-test("shows tool-result images while the tool details stay collapsed", () => {
+test("shows tool-result images only when the tool call is expanded", (t) => {
   const block = {
     type: "toolCall",
     toolCallId: "call-shot-1",
@@ -907,17 +1056,23 @@ test("shows tool-result images while the tool details stay collapsed", () => {
       { type: "image", data: "YWJj", mimeType: "image/png" },
     ],
   };
-  const html = renderMessage({
+  t.after(() => setToolCallExpanded(block.toolCallId, false));
+  const render = () => renderMessage({
     role: "assistant",
     provider: "anthropic",
     model: "claude-test",
     content: [block],
   }, { toolResults: new Map([[block.toolCallId, result]]) });
 
+  const collapsed = render();
+  assert.match(collapsed, /page_screenshot/);
+  assert.doesNotMatch(collapsed, /<img|captured-1280x720/);
+
+  setToolCallExpanded(block.toolCallId, true);
+  const html = render();
   assert.match(html, /<button[^>]+aria-label="Preview image"[^>]*>/);
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
-  assert.doesNotMatch(html, /captured-1280x720/);
-  assert.doesNotMatch(html, /"tabId"/);
+  assert.match(html, /captured-1280x720/);
 });
 
 test("uses the unanswered truncation notice for an empty length reply", () => {
@@ -1224,7 +1379,7 @@ test("an edit card draws the applied patch in two columns while there is room", 
       { toolResults: new Map([[block.toolCallId, result]]) },
     );
     assert.ok(html.includes(TWO_COLUMN_GRID), "the card reaches the patch view");
-    assert.ok(html.includes("const value = &quot;new&quot;;"));
+    assert.ok(textOf(html).includes('const value = "new";'));
   } finally {
     clearExpandedToolCalls();
   }
@@ -1232,17 +1387,33 @@ test("an edit card draws the applied patch in two columns while there is room", 
 
 test("the same patch in one column: no line twice, the removed line above what replaces it", () => {
   const stacked = renderPatchFiles(parseUnifiedPatch(EDIT_PATCH), "stacked");
+  const stackedText = textOf(stacked);
 
   assert.ok(!stacked.includes("grid-template-columns"), "nothing stands beside anything");
-  assert.equal(countIn(stacked, "const keep = true;"), 1);
-  assert.equal(countIn(stacked, "const value = &quot;old&quot;;"), 1);
-  assert.equal(countIn(stacked, "const value = &quot;new&quot;;"), 1);
-  assert.ok(stacked.indexOf("&quot;old&quot;;") < stacked.indexOf("&quot;new&quot;;"));
+  assert.equal(countIn(stackedText, "const keep = true;"), 1);
+  assert.equal(countIn(stackedText, 'const value = "old";'), 1);
+  assert.equal(countIn(stackedText, 'const value = "new";'), 1);
+  assert.ok(stackedText.indexOf('"old";') < stackedText.indexOf('"new";'));
 
   // The two columns pay for themselves by printing every context line twice.
   const split = renderPatchFiles(parseUnifiedPatch(EDIT_PATCH), "split");
   assert.ok(split.includes(TWO_COLUMN_GRID));
   assert.equal(countIn(split, "const keep = true;"), 2);
+});
+
+test("a changed line paired with one other marks its changed words, in both layouts", () => {
+  for (const layout of ["split", "stacked"]) {
+    const html = renderPatchFiles(parseUnifiedPatch(EDIT_PATCH), layout);
+    assert.equal(countIn(html, '<span class="diff-word-removed">old</span>'), 1, layout);
+    assert.equal(countIn(html, '<span class="diff-word-added">new</span>'), 1, layout);
+    // Only the word: the rest of the line and the context stay as they were.
+    assert.equal(countIn(html, "diff-word-"), 2, layout);
+  }
+  // An apply_patch call whose input still streams marks nothing until it is complete.
+  const streaming = renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(PatchDiffFiles, { files: parseUnifiedPatch(EDIT_PATCH), layout: "split", markWords: false })),
+  );
+  assert.equal(countIn(streaming, "diff-word-"), 0);
 });
 
 test("one column names a file section by the file's own path, not by Before and After", () => {
@@ -1259,8 +1430,8 @@ test("one column names a file section by the file's own path, not by Before and 
 `);
   const html = renderPatchFiles(files, "stacked");
 
-  assert.ok(html.includes("b/one.ts"), "the first file names its section");
-  assert.ok(html.includes("b/two.ts"), "the second file names its section");
+  assert.ok(html.includes(">one.ts<"), "the first file names its section");
+  assert.ok(html.includes(">two.ts<"), "the second file names its section");
   assert.ok(!html.includes(">Before<") && !html.includes(">After<"), "two labels over one column read as two columns");
 });
 
@@ -1306,11 +1477,11 @@ test("one column names a deleted file's section by its old path", () => {
 +b
 `), "stacked");
 
-  assert.ok(html.includes(">a/gone.ts<"));
+  assert.ok(html.includes(">gone.ts<"));
   assert.ok(!html.includes("/dev/null"));
 });
 
-test("a read image the model saw as a placeholder says so under the card, collapsed or not", (t) => {
+test("a read image the model saw as a placeholder says so on the card, collapsed or not", (t) => {
   const block = { type: "toolCall", toolCallId: "read-image-unsupported", toolName: "read", input: { path: "red.png" } };
   t.after(() => setToolCallExpanded(block.toolCallId, false));
   const message = { role: "assistant", provider: "fake", model: "text-only", content: [block] };
@@ -1328,7 +1499,7 @@ test("a read image the model saw as a placeholder says so under the card, collap
     setToolCallExpanded(block.toolCallId, expanded);
     const html = renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) });
     assert.ok(textOf(html).includes(notice), expanded ? "expanded" : "collapsed");
-    assert.match(html, /<img/, "the image still shows");
+    assert.equal(/<img/.test(html), expanded, "the image shows only when expanded");
   }
 
   setToolCallExpanded(block.toolCallId, true);
@@ -1342,4 +1513,29 @@ test("readImageUnsupportedModel reads only a read result's model name", () => {
   assert.equal(readImageUnsupportedModel("read", { imageUnsupportedByModel: "" }), null);
   assert.equal(readImageUnsupportedModel("read", { imageUnsupportedByModel: 3 }), null);
   assert.equal(readImageUnsupportedModel("read", undefined), null);
+});
+
+test("a collapsed custom message's preview never ends in half an emoji", () => {
+  // 299 letters, then an emoji whose two UTF-16 halves straddle the 300th place.
+  const preview = customMessagePreview(`${"a".repeat(299)}\u{1F680} and more`);
+  assert.equal(preview, "a".repeat(299));
+  assert.equal(preview.isWellFormed(), true);
+  assert.equal(customMessagePreview(`${"a".repeat(298)}\u{1F680} and more`), `${"a".repeat(298)}\u{1F680}`);
+});
+
+test("an apply_patch header's file list never ends in half an emoji", () => {
+  // The joined paths are cut at 120 units: 119 letters, then an emoji across the cut.
+  const html = renderMessage({
+    role: "assistant",
+    provider: "openai",
+    model: "gpt-test",
+    content: [{
+      type: "toolCall",
+      toolCallId: "call-patch-emoji",
+      toolName: "apply_patch",
+      input: { input: `*** Begin Patch\n*** Add File: ${"a".repeat(119)}\u{1F680}.md\n+x\n*** End Patch` },
+    }],
+  });
+  assert.match(html, new RegExp(`${"a".repeat(119)}<`));
+  assert.doesNotMatch(html, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
 });

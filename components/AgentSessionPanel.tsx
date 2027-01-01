@@ -3,12 +3,12 @@
 import type { Translate } from "@/lib/i18n/types";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { countRunningSubagents, sideChatTitle } from "@/lib/session-family";
+import { canDeleteFamilyMember, countRunningSubagents, sideChatTitle } from "@/lib/session-family";
 import { MAX_SESSION_STATS_IDS, type SessionUsageSummary } from "@/lib/session-stats";
 import { formatActiveDuration, formatCompactCount, formatCostShort } from "@/lib/session-stats-format";
 import type { SessionInfo, SubagentSessionStatus } from "@/lib/types";
 import { DeleteConfirm } from "./SessionTree";
-import { TrashIcon } from "./SidebarIcons";
+import { SidePanelIcon, TrashIcon } from "./SidebarIcons";
 import { errorMessage } from "@/lib/errors";
 
 interface Props {
@@ -23,8 +23,8 @@ interface Props {
   onToggleSubagentTab: (sessionId: string, label: string, side?: boolean) => void;
   /** Forks the main agent into a side chat and opens its tab; answers the refusal to show, or null. */
   onNewSideChat: () => Promise<string | null>;
-  /** Deletes one side chat and its tab; answers the failure to show, or null. */
-  onDeleteSideChat: (sessionId: string) => Promise<string | null>;
+  /** Deletes one side chat or settled subagent and its tab; answers the failure to show, or null. */
+  onDeleteSession: (sessionId: string) => Promise<string | null>;
 }
 
 const STATS_POLL_MS = 3000;
@@ -189,7 +189,7 @@ export function statusColor(status: SubagentSessionStatus): string {
 export function StatusIcon({ status }: { status: SubagentSessionStatus }) {
   if (status === "running" || status === "starting") {
     return (
-      <svg className="animate-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <svg className="animate-spin motion-reduce:animate-none" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" opacity="0.25" />
         <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
       </svg>
@@ -378,10 +378,7 @@ function AgentRow({
           disabled={selected}
           onClick={onToggleTab}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" />
-            {tabShown && <path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4z" fill="currentColor" />}
-          </svg>
+          <SidePanelIcon size={14} filled={tabShown} />
         </RowSideButton>
       )}
       {onDelete && (
@@ -431,13 +428,19 @@ function RowSideButton({ title, pressed, danger, disabled, onClick, children }: 
   );
 }
 
-export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, runningSessionIds, onSelectSession, openSubagentTabIds, onToggleSubagentTab, onNewSideChat, onDeleteSideChat }: Props) {
+export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, runningSessionIds, onSelectSession, openSubagentTabIds, onToggleSubagentTab, onNewSideChat, onDeleteSession }: Props) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [newSideChatPending, setNewSideChatPending] = useState(false);
   const [newSideChatError, setNewSideChatError] = useState<string | null>(null);
-  const [confirmDeleteSideChatId, setConfirmDeleteSideChatId] = useState<string | null>(null);
-  const [deleteSideChatError, setDeleteSideChatError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // A question whose row is gone or has started again (a resume) closes for good, so it does not
+  // come back unasked when that run settles.
+  if (confirmDeleteId) {
+    const target = subagents.find((session) => session.id === confirmDeleteId);
+    if (!target || !canDeleteFamilyMember(target, runningSessionIds)) setConfirmDeleteId(null);
+  }
   const handleNewSideChat = async () => {
     setNewSideChatPending(true);
     setNewSideChatError(null);
@@ -450,16 +453,16 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
     }
   };
   // As the sidebar's: the confirmation goes at once, a failure shows above the rows.
-  const handleDeleteSideChat = async (sessionId: string) => {
-    setConfirmDeleteSideChatId(null);
-    setDeleteSideChatError(null);
+  const handleDelete = async (sessionId: string) => {
+    setConfirmDeleteId(null);
+    setDeleteError(null);
     let error: string | null;
     try {
-      error = await onDeleteSideChat(sessionId);
+      error = await onDeleteSession(sessionId);
     } catch (caught) {
       error = errorMessage(caught);
     }
-    if (error) setDeleteSideChatError(t("sidebar.deleteFailed", { error }));
+    if (error) setDeleteError(t("sidebar.deleteFailed", { error }));
   };
   const sortedSubagents = useMemo(() => [...subagents].sort((a, b) => {
     const aRunning = runningSessionIds.has(a.id);
@@ -547,6 +550,13 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
+              // The first Escape clears the search, the next one closes the switcher.
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || !query || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              }}
               placeholder={t("agentSwitcher.search")}
               aria-label={t("agentSwitcher.search")}
               style={{
@@ -568,9 +578,9 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
             onNewSideChat={handleNewSideChat}
             newSideChatPending={newSideChatPending}
           />
-          {(newSideChatError || deleteSideChatError) && (
+          {(newSideChatError || deleteError) && (
             <div role="alert" style={{ padding: "6px 12px", borderBottom: "1px solid var(--border)", color: "var(--danger)", fontSize: 12, overflowWrap: "anywhere" }}>
-              {newSideChatError ?? deleteSideChatError}
+              {newSideChatError ?? deleteError}
             </div>
           )}
           {visibleSubagents.map((session) => (
@@ -591,10 +601,11 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
                 }
                 onToggleSubagentTab(session.id, session.name || relation?.description || relation?.profile || sessionTitle(session));
               }}
-              onDelete={session.relation?.kind === "side" ? () => setConfirmDeleteSideChatId(session.id) : undefined}
-              confirming={confirmDeleteSideChatId === session.id}
-              onDeleteConfirm={() => { void handleDeleteSideChat(session.id); }}
-              onDeleteCancel={() => setConfirmDeleteSideChatId(null)}
+              // A subagent whose run starts again (a resume) loses Delete; its open question closes above.
+              onDelete={canDeleteFamilyMember(session, runningSessionIds) ? () => setConfirmDeleteId(session.id) : undefined}
+              confirming={confirmDeleteId === session.id}
+              onDeleteConfirm={() => { void handleDelete(session.id); }}
+              onDeleteCancel={() => setConfirmDeleteId(null)}
             />
           ))}
           {subagents.length > 0 && visibleSubagents.length === 0 && (

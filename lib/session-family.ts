@@ -3,6 +3,20 @@ import type { SessionInfo } from "./types";
 /** The hidden message at the end of a side chat's inherited history; the chat draws its line there. */
 export const SIDE_BOUNDARY_MESSAGE_TYPE = "pi-web:side-boundary";
 
+/** Collapse a side chat's inherited parent messages by default until the user expands them. */
+export function getSideChatHistoryState(
+  messages: readonly { role?: string; customType?: string }[],
+  hasEarlierMessages: boolean,
+  expanded: boolean,
+): { boundaryIndex: number; hasInherited: boolean; collapsed: boolean; displayOffset: number } {
+  const boundaryIndex = messages.findIndex(
+    (msg) => msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE,
+  );
+  const hasInherited = boundaryIndex > 0 || (boundaryIndex === 0 && hasEarlierMessages);
+  const collapsed = hasInherited && !expanded;
+  return { boundaryIndex, hasInherited, collapsed, displayOffset: collapsed ? boundaryIndex : 0 };
+}
+
 /** The name a side chat starts with, until its first question replaces it. */
 export const SIDE_SESSION_NAME = "Side chat";
 
@@ -82,8 +96,17 @@ function resolveFamilyRoots(sessions: readonly SessionInfo[]): Map<string, strin
   return roots;
 }
 
-/** Groups visible main/fork sessions with every persisted subagent descendant. */
-export function listSessionFamilies(sessions: readonly SessionInfo[]): SessionFamily[] {
+/** Per list: the sidebar and the page's shell ask for the same one on every session switch. */
+const familiesByList = new WeakMap<readonly SessionInfo[], SessionFamily[]>();
+
+/** Groups visible main/fork sessions with every persisted subagent descendant. The list, once grouped, is not changed in place. */
+export function listSessionFamilies(sessions: readonly SessionInfo[]): readonly SessionFamily[] {
+  let families = familiesByList.get(sessions);
+  if (!families) familiesByList.set(sessions, families = groupSessionFamilies(sessions));
+  return families;
+}
+
+function groupSessionFamilies(sessions: readonly SessionInfo[]): SessionFamily[] {
   const rootsBySessionId = resolveFamilyRoots(sessions);
   const families = new Map<string, SessionFamily>();
 
@@ -145,6 +168,19 @@ export function countRunningSubagents(
   runningSessionIds: ReadonlySet<string>,
 ): number {
   return subagents.filter((session) => runningSessionIds.has(session.id)).length;
+}
+
+/**
+ * Whether the Agents switcher offers Delete on a family member: a side chat
+ * always (its run stops with its wrapper), a subagent only once its run has
+ * settled. A run still starting, queued or running is part of the parent's
+ * turn, so its row shows that instead (#1893).
+ */
+export function canDeleteFamilyMember(session: Pick<SessionInfo, "id" | "relation">, runningSessionIds: ReadonlySet<string>): boolean {
+  const relation = session.relation;
+  if (relation?.kind === "side") return true;
+  if (relation?.kind !== "subagent" || runningSessionIds.has(session.id)) return false;
+  return relation.status !== "starting" && relation.status !== "queued" && relation.status !== "running";
 }
 
 /** The top bar's Agents badge: how many run while any does, else how many there are. */

@@ -29,6 +29,7 @@ export interface ModelLike {
   provider: string;
   /** Dollars per million tokens. */
   cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  contextWindow?: number;
 }
 
 export interface ToolInfo {
@@ -39,6 +40,14 @@ export interface ToolInfo {
   /** How the model reaches the tool (pi >= 0.99); absent means `direct`. */
   exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
   sourceInfo?: unknown;
+}
+
+/** pi's `navigateTree()` options: a branch summary's prompt and the label it is filed under. */
+export interface NavigateTreeOptions {
+  summarize?: boolean;
+  customInstructions?: string;
+  replaceInstructions?: boolean;
+  label?: string;
 }
 
 export interface NavigateTreeResult {
@@ -72,6 +81,7 @@ export interface SessionStatsInfo {
 interface PromptTemplateLike {
   name: string;
   description?: string;
+  argumentHint?: string;
   sourceInfo: SlashCommandInfo["sourceInfo"];
 }
 
@@ -84,9 +94,11 @@ interface SkillLike {
 interface ResourceLoaderLike {
   getSkills(): { skills: SkillLike[] };
   getExtensions?(): {
+    extensions?: readonly { path: string }[];
     errors?: readonly { path: string; error: string }[];
     warnings?: readonly { path: string; warning: string }[];
   };
+  getPrompts?(): { diagnostics?: readonly { type: string; message: string; path?: string }[] };
   getAgentsFiles(): { agentsFiles: Array<{ path: string; content: string }> };
 }
 
@@ -102,6 +114,7 @@ interface ExtensionRunnerLike {
   emit?(event:
     | { type: "session_shutdown"; reason: "quit" }
     | { type: "session_before_fork"; entryId: string; position: "before" | "at" }
+    | { type: "session_before_switch"; reason: "new" | "resume"; targetSessionFile?: string }
   ): Promise<unknown>;
   hasHandlers?(eventType: string): boolean;
   /** pi's `user_bash` hook: an extension may run a `!` command itself (`result`) or say how (`operations`). */
@@ -141,8 +154,8 @@ export interface ExtensionUiContextLike {
   setEditorText(text: string): void;
   getEditorText(): string;
   addAutocompleteProvider(): void;
-  setEditorComponent(): void;
-  getEditorComponent(): undefined;
+  setEditorComponent(factory: unknown): void;
+  getEditorComponent(): unknown;
   readonly theme: Theme;
   getAllThemes(): unknown[];
   getTheme(name: string): undefined;
@@ -159,10 +172,14 @@ export interface AgentSessionLike {
   readonly autoCompactionEnabled: boolean;
   readonly autoRetryEnabled: boolean;
   readonly model: ModelLike | undefined;
+  /** Under a virtual selection, the physical model of the latest response: its limits apply. */
+  readonly routedModel?: { model: ModelLike };
   readonly modelRuntime: {
     getModel: (provider: string, modelId: string) => ModelLike | undefined;
     refresh: (options?: { allowNetwork?: boolean; providers?: string[]; signal?: AbortSignal }) => Promise<unknown>;
+    getAvailableSnapshot?: () => readonly { provider: string }[];
   };
+  readonly scopedModels?: readonly { model: { provider: string } }[];
   readonly sessionManager: SessionManager;
   readonly settingsManager: SettingsManager;
   /**
@@ -229,7 +246,7 @@ export interface AgentSessionLike {
   /** An auto-retry waiting out its backoff; optional because test sessions leave it out. */
   readonly isRetrying?: boolean;
   setModel(model: ModelLike): Promise<void>;
-  navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<NavigateTreeResult>;
+  navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<NavigateTreeResult>;
   setThinkingLevel(level: string): void;
   compact(customInstructions?: string): Promise<unknown>;
   setSessionName(name: string): void;
@@ -248,4 +265,6 @@ export interface AgentSessionLike {
   setActiveToolsByName(names: string[]): void;
   abortCompaction(): void;
   getContextUsage(): ContextUsage | undefined;
+  /** Rebuilds the agent's messages from the session file; after a `ctx.newSession()` setup wrote to it. */
+  refreshContext?(): void;
 }

@@ -3,9 +3,17 @@ import {
   isEventIncludedInSnapshot,
   toClientAgentEvent,
 } from "./agent-event-wire";
-import type { AgentWireEvent, PiWebAgentEvent, ServerAgentEvent, ToolExecutionUpdateWireEvent } from "./agent-events";
+import type {
+  AgentWireEvent,
+  ClientMessageUpdateEvent,
+  PiWebAgentEvent,
+  ServerAgentEvent,
+  ToolExecutionUpdateWireEvent,
+} from "./agent-events";
 import type { DebugEventStream } from "./debug-types";
 import { errorMessage } from "./errors";
+import { withoutImageData } from "./live-images";
+import { ToolOutputEncoder } from "./tool-output-delta";
 
 export interface AgentEventStreamSession {
   readonly isStreaming: boolean;
@@ -13,6 +21,12 @@ export interface AgentEventStreamSession {
   readonly streamingMessage: Extract<ServerAgentEvent, { type: "message_start" }>["message"] | null | undefined;
   isAlive?(): boolean;
   isExtensionShutdownRequested?(): boolean;
+  /**
+   * The extensions' footer, header, status items and widgets as they are now, `null` or empty for
+   * none. Only their changes are events, so every opening stream is told them: its page may show
+   * ones from before it lost the stream, or from the wrapper this one replaced.
+   */
+  extensionDisplayEvents?(): ServerAgentEvent[];
   onEvent(listener: (event: ServerAgentEvent) => void): () => void;
 }
 
@@ -48,6 +62,38 @@ let lastBackpressureLogAt = 0;
  * inside the window reaches the client as one event per tool call.
  */
 export const TOOL_UPDATE_COALESCE_MS = 150;
+
+/**
+ * How long a reply's text, thinking or tool-call deltas gather before they go out as one.
+ * A provider sends a delta per few tokens (a hundred or more a second on a fast model), and
+ * each was its own write, `JSON.parse` and render in the page. 33 ms is two frames at 60 Hz:
+ * text still moves 30 times a second, which reads as smooth, while a fast reply sends a few
+ * times fewer events. The first delta after a quiet window or any other event goes at once,
+ * so the first token is never held back.
+ */
+export const DELTA_COALESCE_MS = 33;
+
+type DeltaEvent = ClientMessageUpdateEvent & {
+  assistantMessageEvent: Extract<ClientMessageUpdateEvent["assistantMessageEvent"], { delta: string }>;
+};
+
+/** A `*_delta` the stream may join with the next one of the same block. */
+function asDeltaEvent(event: AgentWireEvent): DeltaEvent | null {
+  if (event.type !== "message_update") return null;
+  const update = event.assistantMessageEvent;
+  return (update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta")
+    && typeof update.delta === "string" && typeof update.contentIndex === "number"
+    ? event as DeltaEvent
+    : null;
+}
+
+/** Two deltas of one block as one: the page's reducer appends `delta`, nothing else. */
+function joinDeltas(first: DeltaEvent, next: DeltaEvent): DeltaEvent | null {
+  const a = first.assistantMessageEvent;
+  const b = next.assistantMessageEvent;
+  if (a.type !== b.type || a.contentIndex !== b.contentIndex) return null;
+  return { type: "message_update", assistantMessageEvent: { ...a, ...b, delta: a.delta + b.delta } };
+}
 
 /**
  * Whether a later event repairs this one if it is dropped. A `*_delta` only
@@ -165,13 +211,16 @@ export function countAgentEventStreams(): number {
  * Open the SSE transport immediately, then publish the session snapshot only
  * after the agent is ready and its event listener has been installed.
  * `meta` (the page's id, the request's reported address and browser label) only labels the
- * stream for the debug panel.
+ * stream for the debug panel. `outputDeltas`: the page puts a running tool's output together from
+ * its changes (lib/tool-output-delta.ts); without it every update carries the whole output.
+ * `deferImages`: it loads a message's images by URL (lib/live-images.ts).
  */
 export function createAgentEventStream(
   req: Request,
   sessionId: string,
   sessionPromise: Promise<AgentEventStreamSession>,
   meta?: { holder?: string | null; address?: string | null; client?: string | null },
+  { outputDeltas = false, deferImages = false }: { outputDeltas?: boolean; deferImages?: boolean } = {},
 ): ReadableStream<Uint8Array> {
   let cancelStream: (closeController: boolean | "error") => void = () => {};
 
@@ -185,6 +234,10 @@ export function createAgentEventStream(
       // Latest `tool_execution_update` per tool call id, waiting for the flush.
       const pendingToolUpdates = new Map<string, ToolExecutionUpdateWireEvent>();
       let toolUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+      const toolOutputs = outputDeltas ? new ToolOutputEncoder() : null;
+      // Deltas gathered while the window since the last one sent is open (DELTA_COALESCE_MS).
+      let pendingDelta: DeltaEvent | null = null;
+      let deltaTimer: ReturnType<typeof setTimeout> | null = null;
 
       // "error": hard-terminate the response (SSE client sees a broken
       // stream and reconnects). Used on process shutdown: a plain close() is
@@ -196,12 +249,16 @@ export function createAgentEventStream(
       // "true": graceful close after we finished writing a final event.
       const cleanup = (closeController: boolean | "error", reason?: Error) => {
         if (closed) return;
+        // A graceful end still delivers the deltas gathered for it.
+        if (closeController === true) flushDelta();
         closed = true;
         activeStreamClosers.delete(cleanup);
         streamInfos.delete(cleanup);
         if (heartbeat !== null) clearInterval(heartbeat);
         if (toolUpdateTimer !== null) clearTimeout(toolUpdateTimer);
+        if (deltaTimer !== null) clearTimeout(deltaTimer);
         pendingToolUpdates.clear();
+        pendingDelta = null;
         unsubscribe?.();
         unsubscribe = null;
         if (abortHandler) req.signal.removeEventListener("abort", abortHandler);
@@ -228,18 +285,19 @@ export function createAgentEventStream(
         queuedBytes: () => Math.max(0, STREAM_HIGH_WATER_MARK_BYTES - (controller.desiredSize ?? STREAM_HIGH_WATER_MARK_BYTES)),
       };
       streamInfos.set(cleanup, info);
-      const enqueueText = (text: string, options?: { droppable?: boolean }) => {
-        if (closed) return;
+      /** Whether the text is on its way: false when it was dropped or the stream is over. */
+      const enqueueText = (text: string, options?: { droppable?: boolean }): boolean => {
+        if (closed) return false;
         const desiredSize = controller.desiredSize;
         if (desiredSize === null) {
           cleanup(false);
-          return;
+          return false;
         }
         const queuedBytes = STREAM_HIGH_WATER_MARK_BYTES - desiredSize;
         if (options?.droppable && queuedBytes > STREAM_HIGH_WATER_MARK_BYTES) {
           droppedEvents += 1;
           logBackpressure(sessionId, queuedBytes, backlogLimitBytes, droppedEvents, false);
-          return;
+          return false;
         }
         if (queuedBytes > backlogLimitBytes) {
           logBackpressure(sessionId, queuedBytes, backlogLimitBytes, droppedEvents, true);
@@ -247,18 +305,57 @@ export function createAgentEventStream(
             "error",
             new Error(`pi-web agent event stream closed: client backlog exceeded ${Math.round(backlogLimitBytes / 1024)} KB`),
           );
-          return;
+          return false;
         }
         try {
           controller.enqueue(encoder.encode(text));
           info.lastWriteAt = Date.now();
+          return true;
         } catch {
           cleanup(false);
+          return false;
         }
       };
+      const enqueueEvent = (data: AgentWireEvent, options?: { droppable?: boolean }) => (
+        enqueueText(`data: ${JSON.stringify(data)}\n\n`, options)
+      );
+      const flushDelta = () => {
+        if (pendingDelta === null) return;
+        const delta = pendingDelta;
+        pendingDelta = null;
+        enqueueEvent(delta, { droppable: true });
+      };
+      // The window ends with what gathered in it; a window that gathered nothing lets the next
+      // delta go at once.
+      const endDeltaWindow = () => {
+        deltaTimer = null;
+        if (pendingDelta === null) return;
+        flushDelta();
+        deltaTimer = setTimeout(endDeltaWindow, DELTA_COALESCE_MS);
+      };
+      const sendDelta = (delta: DeltaEvent) => {
+        if (deltaTimer === null) {
+          enqueueEvent(delta, { droppable: true });
+          deltaTimer = setTimeout(endDeltaWindow, DELTA_COALESCE_MS);
+          return;
+        }
+        const joined = pendingDelta && joinDeltas(pendingDelta, delta);
+        if (joined) {
+          pendingDelta = joined;
+          return;
+        }
+        flushDelta();
+        pendingDelta = delta;
+      };
       // Everything the stream carries goes through here, as the `AgentWireEvent` the page parses.
+      // Gathered deltas go first, so no event overtakes them, and the next delta starts a window.
       const encode = (data: AgentWireEvent, options?: { droppable?: boolean }) => {
-        enqueueText(`data: ${JSON.stringify(data)}\n\n`, options);
+        flushDelta();
+        if (deltaTimer !== null) {
+          clearTimeout(deltaTimer);
+          deltaTimer = null;
+        }
+        return enqueueEvent(data, options);
       };
       // The events this stream writes itself. The session's own are relayed through
       // toClientAgentEvent() (`forwardEvent`).
@@ -267,7 +364,9 @@ export function createAgentEventStream(
         toolUpdateTimer = null;
         const updates = [...pendingToolUpdates.values()];
         pendingToolUpdates.clear();
-        for (const update of updates) encode(update, { droppable: true });
+        for (const update of updates) {
+          if (encode(toolOutputs?.encode(update) ?? update, { droppable: true })) toolOutputs?.note(update);
+        }
       };
       const sendClientEvent = (clientEvent: AgentWireEvent) => {
         if (clientEvent.type === "tool_execution_update") {
@@ -283,12 +382,17 @@ export function createAgentEventStream(
         } else if (clientEvent.type === "agent_end") {
           pendingToolUpdates.clear();
         }
-        encode(clientEvent, { droppable: isDroppableEvent(clientEvent) });
+        toolOutputs?.settle(clientEvent);
+        const delta = asDeltaEvent(clientEvent);
+        if (delta) sendDelta(delta);
+        else encode(clientEvent, { droppable: isDroppableEvent(clientEvent) });
       };
       const forwardEvent = (event: ServerAgentEvent, snapshot: unknown) => {
         if (isEventIncludedInSnapshot(event, snapshot)) return;
         const clientEvent = toClientAgentEvent(event);
-        if (clientEvent) sendClientEvent(clientEvent);
+        if (deferImages && clientEvent?.type === "message_end") {
+          sendClientEvent({ ...clientEvent, message: withoutImageData(clientEvent.message) });
+        } else if (clientEvent) sendClientEvent(clientEvent);
       };
 
       const publishSession = async () => {
@@ -343,6 +447,7 @@ export function createAgentEventStream(
             )),
           });
           info.connectedAt = Date.now();
+          for (const event of session.extensionDisplayEvents?.() ?? []) forwardEvent(event, snapshot);
           for (const event of bufferedEvents) forwardEvent(event, snapshot);
           if (snapshot !== undefined && snapshot !== null) {
             forwardEvent({ type: "message_start", message: snapshot }, undefined);

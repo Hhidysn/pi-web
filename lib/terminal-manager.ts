@@ -1,8 +1,12 @@
 import { randomUUID } from "crypto";
+import { execFile } from "child_process";
+import { readFile } from "fs/promises";
 import { homedir } from "os";
 import type { IPty } from "node-pty";
 import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
 import { samePath } from "./paths";
+import { sanitizeProjectCommandEnvironment } from "./project-command-env";
+import { clearTerminalInputWriters, orderedTerminalInput, type TerminalInputState } from "./terminal-input-order";
 import type { DebugServerGlobal } from "./debug-types";
 
 export type TerminalEvent =
@@ -16,6 +20,7 @@ interface TerminalRecord {
   pty: IPty;
   cwd: string;
   listeners: Set<TerminalListener>;
+  /** The newest output, up to twice MAX_BACKLOG; a new stream replays the last MAX_BACKLOG of it. */
   backlog: string;
   offset: number;
   exited: boolean;
@@ -26,6 +31,8 @@ interface TerminalRecord {
    * (a stream is attached). A record created before a hot reload has none.
    */
   cleanupAt?: number | null;
+  /** Each page's input, by its writer's id. A record created before a hot reload has none. */
+  inputWriters?: Map<string, TerminalInputState>;
 }
 
 declare global {
@@ -35,6 +42,33 @@ declare global {
 // ponytail: bounded replay; use terminal serialization if full-screen snapshots become necessary.
 const MAX_BACKLOG = 128 * 1024;
 export const TERMINAL_RECONNECT_MS = 120_000;
+
+/**
+ * Whether the shell is running a program in the foreground: a pty's foreground process group
+ * (tpgid) is the shell's own at a prompt, and the command's while one runs. The shell's children
+ * are no measure of that: a prompt theme may keep a helper running beside an idle prompt
+ * (powerlevel10k's gitstatusd, zsh-async workers), and such a shell would never be closed. So a
+ * background or stopped job does not count either. Linux has tpgid in /proc; macOS has `ps`.
+ * Windows has neither, and there the answer is always no, so a terminal closes as before.
+ */
+async function runsForegroundProgram(shellPid: number): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  // A pty's shell leads its session, so its process group has its pid.
+  const foreign = (tpgid: number) => tpgid > 0 && tpgid !== shellPid;
+  try {
+    // "pid (comm) state ppid pgrp session tty_nr tpgid …", and comm may hold spaces and brackets.
+    const stat = await readFile(`/proc/${shellPid}/stat`, "utf8");
+    return foreign(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[5]));
+  } catch {
+    // Not Linux.
+  }
+  return new Promise((resolve) => {
+    execFile("ps", ["-o", "tpgid=", "-p", String(shellPid)], { timeout: 5000 }, (error, stdout) => resolve(!error && foreign(Number(stdout.trim()))));
+  });
+}
+
+/** Replaceable in tests. */
+export const terminalChecks = { runsForegroundProgram };
 
 function registry(): Map<string, TerminalRecord> {
   if (!globalThis.__piWebTerminals) {
@@ -49,16 +83,19 @@ function registry(): Map<string, TerminalRecord> {
   return globalThis.__piWebTerminals;
 }
 
-/** A new terminal's environment: the server's own, without the web login password, as a UTF-8 color terminal. */
+/**
+ * A new terminal's environment: the server's own, without the host runtime
+ * variables agent bash drops (ADR 0001: the PORT Next.js writes, NODE_ENV,
+ * NEXT_*, the web login password), as a UTF-8 color terminal.
+ */
 export function shellEnvironment(
   processEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(processEnv)) {
-    // The browser login password guards this server, not the shells it starts.
-    const comparableKey = platform === "win32" ? key.toUpperCase() : key;
-    if (value !== undefined && comparableKey !== "PI_WEB_PASSWORD") env[key] = value;
+  const sanitized = sanitizeProjectCommandEnvironment(processEnv, platform);
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (value !== undefined) env[key] = value;
   }
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
@@ -92,12 +129,36 @@ function emit(record: TerminalRecord, event: TerminalEvent): void {
 function scheduleCleanup(id: string, record: TerminalRecord): void {
   if (record.cleanupTimer || record.listeners.size || registry().get(id) !== record) return;
   record.cleanupAt = Date.now() + TERMINAL_RECONNECT_MS;
-  record.cleanupTimer = setTimeout(() => killTerminal(id), TERMINAL_RECONNECT_MS);
+  record.cleanupTimer = setTimeout(() => void expire(id, record), TERMINAL_RECONNECT_MS);
   record.cleanupTimer.unref?.();
+}
+
+/**
+ * No stream for TERMINAL_RECONNECT_MS. A shell at its prompt is closed; one still running a
+ * program in the foreground (a dev server, a build) is kept, and looked at again after the same time.
+ */
+async function expire(id: string, record: TerminalRecord): Promise<void> {
+  record.cleanupTimer = null;
+  record.cleanupAt = null;
+  const busy = !record.exited && await terminalChecks.runsForegroundProgram(record.pty.pid);
+  // A stream may have come back, or the terminal been closed, while the check ran.
+  if (record.listeners.size || record.cleanupTimer || registry().get(id) !== record) return;
+  if (busy) scheduleCleanup(id, record);
+  else killTerminal(id);
 }
 
 function dimension(value: number, fallback: number): number {
   return Math.min(1000, Math.max(2, Number.isFinite(value) ? Math.floor(value) : fallback));
+}
+
+/** `text.slice(start)` without starting on the trailing half of a surrogate pair. */
+function sliceFrom(text: string, start: number): string {
+  let from = Math.max(0, start);
+  if (from < text.length) {
+    const code = text.charCodeAt(from);
+    if (code >= 0xdc00 && code <= 0xdfff) from += 1;
+  }
+  return text.slice(from);
 }
 
 export function createTerminal(cwd: string, cols: number, rows: number, id: string = randomUUID()): string {
@@ -145,7 +206,9 @@ export function createTerminal(cwd: string, cols: number, rows: number, id: stri
   scheduleCleanup(id, record);
 
   pty.onData((data) => {
-    record.backlog = (record.backlog + data).slice(-MAX_BACKLOG);
+    record.backlog += data;
+    // Cut back once it has doubled, not on every chunk: each cut copies the whole replay.
+    if (record.backlog.length > 2 * MAX_BACKLOG) record.backlog = sliceFrom(record.backlog, record.backlog.length - MAX_BACKLOG);
     record.offset += data.length;
     emit(record, { type: "output", data, offset: record.offset });
   });
@@ -155,6 +218,7 @@ export function createTerminal(cwd: string, cols: number, rows: number, id: stri
     record.cleanupAt = null;
     record.exited = true;
     record.exitCode = exitCode;
+    if (record.inputWriters) clearTerminalInputWriters(record.inputWriters);
     emit(record, { type: "exit", exitCode });
     scheduleCleanup(id, record);
   });
@@ -204,12 +268,13 @@ export function subscribeTerminal(
   if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
   record.cleanupTimer = null;
   record.cleanupAt = null;
-  const start = record.offset - record.backlog.length;
+  const backlog = sliceFrom(record.backlog, record.backlog.length - MAX_BACKLOG);
+  const start = record.offset - backlog.length;
   const reset = after === undefined || after < start || after > record.offset;
   return {
     output: {
       type: "output",
-      data: reset ? record.backlog : record.backlog.slice(after - start),
+      data: reset ? backlog : sliceFrom(backlog, after - start),
       offset: record.offset,
       reset,
     },
@@ -229,6 +294,16 @@ export function writeTerminal(id: string, data: string): boolean {
   return true;
 }
 
+/** `writeTerminal()` for input that waits its turn: false when it was refused, null when there is no shell to type into. */
+export async function writeTerminalInOrder(id: string, writerId: string, seq: number, data: string): Promise<boolean | null> {
+  const record = registry().get(id);
+  if (!record || record.exited) return null;
+  record.inputWriters ??= new Map();
+  if (await orderedTerminalInput(record.inputWriters, writerId, seq, data, (input) => record.pty.write(input))) return true;
+  // The shell may have ended, or the terminal been closed, while this was held.
+  return record.exited || !hasTerminal(id) ? null : false;
+}
+
 export function resizeTerminal(id: string, cols: number, rows: number): boolean {
   const record = registry().get(id);
   if (!record || record.exited) return false;
@@ -239,6 +314,7 @@ export function resizeTerminal(id: string, cols: number, rows: number): boolean 
 export function killTerminal(id: string, force = false): boolean {
   const record = registry().get(id);
   if (!record) return false;
+  if (record.inputWriters) clearTerminalInputWriters(record.inputWriters);
   if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
   record.cleanupAt = null;
   registry().delete(id);

@@ -37,7 +37,10 @@ function hasFocusedEditableElement(): boolean {
   const activeElement = document.activeElement;
   if (!(activeElement instanceof HTMLElement)) return false;
 
+  // What has the focus inside a frame (a web card's) cannot be seen from here, but only a field
+  // brings the keyboard up.
   return activeElement.isContentEditable
+    || activeElement.tagName === "IFRAME"
     || activeElement.tagName === "INPUT"
     || activeElement.tagName === "SELECT"
     || activeElement.tagName === "TEXTAREA";
@@ -53,7 +56,12 @@ const SETTLE_DELAYS_MS = [48, 120, 240, 420, 720];
 /**
  * Keep the app height aligned with the visual viewport while a mobile keyboard
  * is open. iOS standalone PWAs can leave 100dvh at the layout viewport height,
- * which puts the composer behind the keyboard and may scroll the page itself.
+ * which puts the composer behind the keyboard, and may scroll the page itself.
+ *
+ * The root keeps the document's scroll lock at 100%, so a page left shifted
+ * there is put back as before. Only a zoomed-in page is left alone: it pans its
+ * visual viewport, which a root lock can hold back (Safari), so the lock is
+ * released for exactly that state (`html[data-zoomed]`).
  */
 export function useViewportHeight(): void {
   useEffect(() => {
@@ -83,8 +91,18 @@ export function useViewportHeight(): void {
         delete root.dataset.keyboardOpen;
       }
 
-      const pageWasShifted = window.scrollX !== 0 || window.scrollY !== 0;
+      // Only a zoomed-in page may pan at the document level, and the root lock
+      // it needs released exists for that state alone. A zoomed-out page has no
+      // pan, so it keeps the lock too.
       const isUnscaled = Math.abs(viewport.scale - 1) < 0.01;
+      const isZoomedIn = !isUnscaled && viewport.scale > 1;
+      if (isZoomedIn) root.dataset.zoomed = "true";
+      else delete root.dataset.zoomed;
+
+      // Unzoomed pages keep the behavior they had before pinch-zoom support:
+      // WebKit can leave a shift after the keyboard animation that the clamped
+      // layout does not take back by itself.
+      const pageWasShifted = window.scrollX !== 0 || window.scrollY !== 0;
       if (pageWasShifted && isUnscaled) {
         window.scrollTo(0, 0);
       }
@@ -162,6 +180,7 @@ export function useViewportHeight(): void {
       settleTimers.clear();
       root.style.removeProperty("--app-viewport-height");
       delete root.dataset.keyboardOpen;
+      delete root.dataset.zoomed;
     };
   }, []);
 }

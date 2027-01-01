@@ -209,8 +209,8 @@ function reply() {
       eventStreams: { total: 3 },
       sseTotal: 5,
       pages: [
-        { holder: "page-other-456", address: "192.168.1.20", client: "Safari · iOS", agent: 2, terminal: 1, fileWatch: 0 },
-        { holder: "page-mine-123", address: "127.0.0.1", client: "Chrome · macOS", agent: 1, terminal: 0, fileWatch: 1 },
+        { holder: "page-other-456", address: "192.168.1.20", client: "Safari · iOS", agent: 2, terminal: 1, fileWatch: 0, notifications: 0 },
+        { holder: "page-mine-123", address: "127.0.0.1", client: "Chrome · macOS", agent: 1, terminal: 0, fileWatch: 1, notifications: 0 },
       ],
       fileWatches: 1,
       terminals: { count: 1, listeners: 1, detached: 0, exited: 0, nextCleanupAt: null },
@@ -372,7 +372,7 @@ test("one boxed word per stream and provider: this page's first and filled, othe
   // A page opened without a page id or a known browser still gets its row.
   const bare = reply();
   bare.server.sseTotal = 1;
-  bare.server.pages = [{ holder: null, address: null, client: null, agent: 1, terminal: 0, fileWatch: 0 }];
+  bare.server.pages = [{ holder: null, address: null, client: null, agent: 1, terminal: 0, fileWatch: 0, notifications: 0 }];
   const bareRow = pageList(render({ server: server({ reply: bare }) }));
   assert.match(bareRow, /<span class="debug-page-icons"><\/span><span class="debug-page-client is-dim">unknown browser<\/span><span class="debug-page-address">—<\/span><span class="debug-page-holder">no page id<\/span>/);
   const strip = serverHead(html);
@@ -700,8 +700,7 @@ test("the panel keeps to the theme and to Safari 16.2: tokens, the three state c
   assert.doesNotMatch(outside, /\{[^}]*\{/, "no nested rule");
   assert.match(css, /container-type: inline-size;\s*container-name: debug-panel;/);
   assert.match(css, /@container debug-panel \(max-width: 520px\)/);
-  // Escape on document (before the window's Stop shortcut), and nothing that keeps a session alive.
-  assert.match(panelSource, /document\.addEventListener\("keydown", handleKeyDown\)/);
+  // Nothing that keeps a session alive.
   assert.doesNotMatch(panelSource, /\/lease|\/events|EventSource|sendAgentCommand|method: "POST"/);
   // The sidebar shows nothing: the panel writes no labels anywhere.
   assert.doesNotMatch(panelSource, /debug-overlay-store|setDebugOverlay/);
@@ -735,25 +734,23 @@ test("the Debug button only toggles its panel, left of the session stats", () =>
   assert.notEqual(enLocale.messages["debug.title"], enLocale.messages["session.title"], "e2e finds the stats button by its own name");
 
   // Desktop: after the chat's actions, right before the stats, taking the free space.
-  assert.match(shellSource, /\{renderChatToolbarActions\(false\)\}\s*\{renderDebugButton\(false\)\}\s*\{renderSessionStatsButton\(false\)\}/);
+  // The session's title grows into that space while the sidebar is hidden; the Debug
+  // button keeps its auto margin for when it is not there.
+  assert.match(shellSource, /\{renderChatToolbarActions\(false\)\}\s*\{renderTopBarSessionTitle\(\)\}\s*\{renderDebugButton\(false\)\}\s*<ToolbarStateView feed=\{toolbarFeed\}>\{\(state\) => renderSessionStatsButton\(false, state\)\}<\/ToolbarStateView>/);
   assert.match(button, /marginLeft: mobile \? 0 : "auto"/);
-  const stats = between(shellSource, "const renderSessionStatsButton = (mobile: boolean) => {", "const renderDebugButton");
+  const stats = between(shellSource, "const renderSessionStatsButton = (mobile: boolean, { sessionStats, contextUsage }: ChatToolbarState) => {", "const renderDebugButton");
   assert.match(stats, /\n\s*marginLeft: 0,/);
   assert.match(shellSource, /marginLeft: !mobile && !showChat \? "auto" : 0,/);
   // Phones: before the stats on a wide one, in the "more" overlay on a narrow one.
-  assert.match(shellSource, /\{!isNarrowMobile && renderChatToolbarActions\(true\)\}\s*\{!isNarrowMobile && renderDebugButton\(true\)\}\s*\{renderSessionStatsButton\(true\)\}/);
+  assert.match(shellSource, /\{!isNarrowMobile && renderChatToolbarActions\(true\)\}\s*\{!isNarrowMobile && renderDebugButton\(true\)\}\s*<ToolbarStateView feed=\{toolbarFeed\}>\{\(state\) => renderSessionStatsButton\(true, state\)\}<\/ToolbarStateView>/);
   assert.match(shellSource, /\{renderChatToolbarActions\(true\)\}\s*\{renderDebugButton\(true\)\}\s*<\/div>/);
 });
 
-test("Escape with focus in the panel gives it back to the Debug button, after the panel left the page", () => {
-  assert.match(panelSource, /<section ref=\{sectionRef\} className="debug-panel"/);
-  assert.match(panelSource, /createDebugPanelEscapeListener\(\s*document,\s*\(\) => sectionRef\.current,\s*\(restoreFocus\) => onCloseRef\.current\(restoreFocus\),\s*\)/);
-  const button = between(shellSource, "const renderDebugButton = (mobile: boolean) => {", "const renderMainFileToggle");
-  assert.match(button, /<button\s+ref=\{debugButtonRef\}/);
-  const close = between(shellSource, "const closeDebugPanel = useCallback(", "}, []);");
-  assert.match(close, /\(restoreFocus: boolean\) => \{\s*setActiveTopPanel\(\(panel\) => panel === "debug" \? null : panel\);\s*if \(restoreFocus\) requestAnimationFrame\(\(\) => focusIfLost\(document, debugButtonRef\.current\)\);/);
-  assert.match(shellSource, /import \{ focusIfLost \} from "@\/lib\/stacked-dialog";/);
-  assert.match(shellSource, /onClose=\{closeDebugPanel\}/);
+test("Escape with focus in the panel gives it back to the panel's button, after the panel left the page", () => {
+  assert.doesNotMatch(panelSource, /"keydown"/, "the top bar listens for all its panels");
+  const dismiss = between(shellSource, "if (!activeTopPanel) return;\n    const close", "}, [activeTopPanel]);");
+  assert.match(dismiss, /requestAnimationFrame\(\(\) => focusIfLost\(/);
+  assert.match(dismiss, /data-top-panel-button="\$\{activeTopPanel\}"/);
 
   // What that frame does: focus that fell to the page goes to the button; focus put elsewhere stays.
   const focused = [];
@@ -787,7 +784,7 @@ test("AppShell reads the chat's reader through its toolbar feed and keeps the pa
   assert.match(shellSource, /readerRef=\{debugSnapshotReaderRef\}/);
   assert.match(shellSource, /<DebugPanelBoundary fallback=\{translate\("debug\.failed"\)\}>\s*<DebugPanel\s/);
   assert.match(shellSource, /useEffect\(\(\) => \{\s*startPageVisibilityTracking\(\);\s*\}, \[\]\);/);
-  for (const [name, next] of [["handleCwdChange", "handleSelectSession"], ["handleSelectSession", "handleNewSession"], ["handleNewSession", "hydrateSelectedSession"], ["handleSessionDeleted", "handleOpenFile"]]) {
+  for (const [name, next] of [["handleCwdChange", "handleSelectSession"], ["handleSelectSession", "handleNewSession"], ["handleNewSession", "handleSessionCreated"], ["handleSessionDeleted", "handleOpenFile"]]) {
     const body = between(shellSource, `const ${name} = useCallback`, `const ${next} = useCallback`);
     assert.match(body, /setActiveTopPanel\(\(panel\) => panel === "debug" \? panel : null\);/, name);
     assert.doesNotMatch(body, /setActiveTopPanel\(null\)/, name);

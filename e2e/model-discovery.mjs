@@ -29,9 +29,11 @@ export async function checkModelDiscovery(page) {
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
     await settings.getByRole("button", { name: "Models", exact: true }).click();
     const modelRows = settings.locator(".models-sidebar-indented-item");
-    await modelRows.filter({ hasText: /^claude-existing$/ }).waitFor(); // a model without a name is listed by its id
-    assert.equal(await modelRows.filter({ hasText: /^Relay Existing$/ }).count(), 1, "A model is listed by its models.json name");
-    await settings.locator(".config-sidebar-item").filter({ hasText: /^Anthropic$/ }).click();
+    // A provider lists its models once it is opened; until then its row ends with their count.
+    await settings.locator(".config-sidebar-item").filter({ hasText: /^relay1?$/ }).click();
+    await modelRows.filter({ hasText: /^Relay Existing$/ }).waitFor(); // a model is listed by its models.json name
+    await settings.locator(".config-sidebar-item").filter({ hasText: /^Anthropic1?$/ }).click();
+    await modelRows.filter({ hasText: /^claude-existing$/ }).waitFor(); // one without a name by its id
     const api = settings.locator(".config-field-label").filter({ hasText: /^API$/ }).locator("..").locator("select");
     assert.equal(await api.inputValue(), "", "A missing protocol stays unspecified in the editor");
     const discover = async () => {
@@ -50,11 +52,17 @@ export async function checkModelDiscovery(page) {
     assert.equal(discoveries[1].provider.api, "openai-responses", "Explicit protocols must stay authoritative");
     assert.equal(discoveries[1].provider.baseUrl, "https://example.invalid/v1");
 
+    // Visiting a provider leaves the draft as the file is, so there is nothing to save.
+    const save = settings.getByRole("button", { name: "Save", exact: true });
+    assert.equal(await save.isDisabled(), true, "Visiting a provider must not put a guessed protocol in the draft");
+    const baseUrl = settings.locator(".config-field-label").filter({ hasText: /^Base URL$/ }).locator("..").locator("input");
+    await baseUrl.fill("https://example.invalid/v2");
     const saveResponse = page.waitForResponse((reply) => reply.url().endsWith("/api/models-config") && reply.request().method() === "PUT");
-    await settings.getByRole("button", { name: "Save", exact: true }).click();
+    await save.click();
     await saveResponse;
-    assert.equal(saved.providers.anthropic.api, undefined, "Visiting a provider must not persist a guessed protocol");
+    assert.equal(saved.providers.anthropic.api, undefined, "Saving an edit must not persist a guessed protocol");
     assert.equal(saved.providers.relay.api, "openai-responses");
+    assert.equal(saved.providers.relay.baseUrl, "https://example.invalid/v2");
     await settings.getByRole("button", { name: "Close", exact: true }).click();
     console.log("PASS: discovery preserves catalog protocols and explicit overrides without changing them on Save");
   } finally {

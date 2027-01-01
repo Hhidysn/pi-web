@@ -1,6 +1,7 @@
 import { mkdir, readdir, realpath, stat } from "fs/promises";
-import { homedir } from "os";
 import path from "path";
+import { runtimeHome } from "./runtime-home";
+import { compareFileNames } from "./search-tree";
 
 export interface BrowsableDirectory {
   name: string;
@@ -15,7 +16,7 @@ export function shouldShowWindowsDrivePicker(
 }
 
 export function getBrowseStartDirectory(directory?: string): string {
-  return directory || homedir();
+  return directory || runtimeHome();
 }
 
 export function getWindowsDriveCandidates(): BrowsableDirectory[] {
@@ -38,9 +39,16 @@ export async function listWindowsDrives(): Promise<BrowsableDirectory[]> {
   return candidates.filter((drive): drive is BrowsableDirectory => drive !== null);
 }
 
-export function normalizeDirectory(directory: string): string {
-  if (directory === "~") return homedir();
-  if (directory.startsWith("~/")) return path.resolve(homedir(), directory.slice(2));
+/** `~/x`, and on Windows also `~\x`, names x in the home folder. */
+export function isHomeRelative(directory: string, platform: NodeJS.Platform = process.platform): boolean {
+  return directory.startsWith("~/") || (platform === "win32" && directory.startsWith("~\\"));
+}
+
+export function normalizeDirectory(typed: string): string {
+  // Explorer's "Copy as path" puts the path in quotes.
+  const directory = typed.replace(/^"(.+)"$/, "$1");
+  if (directory === "~") return runtimeHome();
+  if (isHomeRelative(directory)) return path.resolve(runtimeHome(), directory.slice(2));
   return path.resolve(directory);
 }
 
@@ -96,7 +104,9 @@ export async function listDirectories(directory: string): Promise<BrowsableDirec
     }
   }));
 
+  // Hidden folders last: a home folder has dozens, and the projects stood below them all.
+  const isHidden = (entry: BrowsableDirectory) => Number(entry.name.startsWith("."));
   return candidates
     .filter((entry): entry is BrowsableDirectory => entry !== null)
-    .sort((left, right) => left.name.localeCompare(right.name));
+    .sort((left, right) => isHidden(left) - isHidden(right) || compareFileNames(left.name, right.name));
 }

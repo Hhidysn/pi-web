@@ -1,6 +1,6 @@
 # Running Pi Web in Docker
 
-This project ships a production image and a Compose example. The image runs as the unprivileged `node` user, listens on port `30141` inside the container, and includes `bash` and `git` for Pi Web's terminal, shell, and Git features. The application itself does not require a Docker-specific environment variable to start; the image supplies its container bind address and port. The Compose example requires a password so the high-privilege UI is not accidentally exposed without authentication.
+This project ships a production image and a Compose example. The image runs as the unprivileged `node` user, listens on port `30141` inside the container, and includes `bash`, `git` and `openssh-client` for Pi Web's terminal, shell, and Git features. The application itself does not require a Docker-specific environment variable to start; the image supplies its container bind address and port. The Compose example requires a password so the high-privilege UI is not accidentally exposed without authentication.
 
 ## Start with Compose
 
@@ -14,6 +14,28 @@ docker compose up --build -d
 Open <http://localhost:30141>. The published port is bound to host loopback only. To use another local port, set `PI_WEB_PORT` in `.env`; the application still listens on `30141` inside the container.
 
 The equivalent Podman command is `podman compose up --build -d` when the Compose provider is installed. To build without Compose, run `podman build -t pi-web .`.
+
+## From a phone or another computer
+
+Browsers offer notifications only over HTTPS, so serve Pi Web over HTTPS rather than opening its port to your network. On a Tailscale network, [`tailscale serve`](https://tailscale.com/kb/1312/serve) does that with a real certificate, for devices on that network only. With Tailscale running on the Docker host (a NAS, for example):
+
+1. Set the host's Tailscale name in `.env`, then run `docker compose up -d` again:
+
+   ```dotenv
+   PI_WEB_ALLOWED_HOSTS=nas.your-tailnet.ts.net
+   ```
+
+2. Serve the published port:
+
+   ```sh
+   tailscale serve --bg 30141
+   ```
+
+   If your tailnet has no HTTPS certificates yet, enable them first ([how](https://tailscale.com/kb/1153/enabling-https)). Machine names with a certificate are listed in a public log.
+
+3. Open `https://nas.your-tailnet.ts.net` on the other device and sign in with `PI_WEB_PASSWORD`. In Chrome or Edge, install it as an app from the browser's menu: it gets its own window and icon.
+
+On another kind of private network, a reverse proxy with a certificate the devices trust does the same; see [Serving Pi Web over HTTP/2](http2.md#remote-access).
 
 ## Persistent and injected volumes
 
@@ -36,6 +58,7 @@ That bind mount is read/write because Pi Web updates settings, credentials, sess
 Other useful optional mounts, depending on your setup:
 
 - `~/.agents/skills` to `/home/node/.agents/skills` (read-only if skills are only consumed; read/write if you install/manage global skills in the container).
+- `~/.ssh` to `/home/node/.ssh` when the agent should clone private repositories over SSH.
 - A host project folder to the same absolute path inside the container.
 - Additional project directories to their corresponding container paths if sessions/worktrees use them.
 
@@ -53,6 +76,29 @@ WORKSPACE_CONTAINER_DIR=/home/alice/src/project
 The paths that existed on the host when the sessions were created must be mounted into the container. Paths are not rewritten when sessions are imported.
 
 For Podman on SELinux hosts, bind mounts may need a `:Z` label suffix. Rootless Podman/Docker bind mounts also need permissions that let UID 1000 (the image's `node` user) access the files; adjust host ownership or use your engine's user-namespace mapping as appropriate.
+
+### Cloning over SSH
+
+The image ships `ssh`, `ssh-keygen`, `ssh-keyscan` and `ssh-add`, so `git clone git@…` works once the container has a key and the server's host key. To use a key you already have, mount its directory — read-only is enough, but then add the host keys on the host first, because ssh cannot write `known_hosts` there:
+
+```yaml
+      - ${HOME}/.ssh:/home/node/.ssh:ro
+```
+
+To create one in the container instead, use the terminal; a writable `~/.ssh` is needed, so mount it read/write or generate the key in a mounted folder and point `GIT_SSH_COMMAND` at it:
+
+```sh
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' -C 'pi-web'
+```
+
+Add the public key to the Git host, and record its host key so the first clone does not stop at an interactive confirmation the agent cannot answer:
+
+```sh
+ssh-keyscan github.com >> ~/.ssh/known_hosts
+```
+
+SSH refuses a key that other users can read, so a bind-mounted `~/.ssh` must be owned by UID 1000 (the image's `node` user) with mode `700` on the directory and `600` on the private key. Never bake a private key into the image.
 
 ## Environment variables
 
@@ -88,6 +134,7 @@ Then set `PI_WEB_APP_NAME=Work Pi` in `.env` and run `docker compose up -d` to r
 - `PI_WEB_PUSH_SUBJECT`: optional Web Push VAPID subject.
 - `GITHUB_TOKEN` or `GH_TOKEN`: optional GitHub API token used by skill update checks; `SKILLS_API_URL` overrides the skills service base URL.
 - `PI_WEB_PERF`, `PI_WEB_SSE_BACKLOG_LIMIT_BYTES`: performance diagnostics / SSE backpressure tuning.
+- `PI_WEB_WORKTREE_BASE_SUFFIX`: suffix of the folder Pi Web creates worktrees in; see [worktrees.md](worktrees.md).
 
 Refer to the Configuration section of the main README for option defaults and validation details. Never bake passwords or provider tokens into the image.
 

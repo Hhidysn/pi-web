@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { cycleListIndex } from "@/lib/composer-menus";
+import { loadFoldedProviders, saveProviderFolded } from "@/lib/provider-folds";
 import { SelectorRow } from "./SelectorRow";
+import { ChevronIcon } from "./SidebarIcons";
 
 export interface ModelSelectorOption {
   provider: string;
@@ -11,6 +14,8 @@ export interface ModelSelectorOption {
   providerName?: string;
   modelId: string;
   name: string;
+  /** What pi's `/model` says after the name, such as where a llama.cpp model comes from. */
+  label?: string;
 }
 
 export interface ModelSelectorGroup {
@@ -45,16 +50,19 @@ interface ModelSelectorProps {
 }
 
 const MODEL_FILTER_THRESHOLD = 8;
+const CLEAR_ROW = "\u0000clear";
 
+const optionKey = (option: { provider: string; modelId: string }) => `${option.provider}:${option.modelId}`;
+
+/** Every word has to match, in any order, as in pi's /model: "relay glm" finds one provider's GLM. */
 export function filterModelOptions(options: ModelSelectorOption[], query: string): ModelSelectorOption[] {
-  const normalizedQuery = query.trim().toLocaleLowerCase();
-  if (!normalizedQuery) return options;
+  const words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return options;
 
-  return options.filter((option) => (
-    `${option.name} ${option.providerName ?? ""} ${option.modelId} ${option.provider}/${option.modelId}`
-      .toLocaleLowerCase()
-      .includes(normalizedQuery)
-  ));
+  return options.filter((option) => {
+    const text = `${option.name} ${option.label ?? ""} ${option.providerName ?? ""} ${option.modelId} ${option.provider}/${option.modelId}`.toLocaleLowerCase();
+    return words.every((word) => text.includes(word));
+  });
 }
 
 /** Groups in first-appearance order; never re-sorts, so a models.json provider keeps its file's order (#783). */
@@ -120,11 +128,24 @@ export function ModelSelector({
   const isMobile = useIsMobile();
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const listId = useId();
   const [open, setOpen] = useState(false);
   const [anchorRect, setAnchorRect] = useState<{ top: number; right: number; bottom: number; left: number; width: number } | null>(null);
   const [filter, setFilter] = useState("");
   // pi's /model starts on the scope; Tab on the filter or a tap switches.
   const [showAll, setShowAll] = useState(false);
+  const [folded, setFolded] = useState<ReadonlySet<string>>(() => new Set());
+  const listRef = useRef<HTMLDivElement>(null);
+  // The keyboard's row, as pi's /model has one: null is the first visible row.
+  const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  // Set by the keys, opening, the filter and the scope; never by the pointer or a fold.
+  const revealHighlight = useRef(false);
+  const pointerAt = useRef<{ x: number; y: number } | null>(null);
+  // The room taken at the last fold, kept until the panel closes: a shorter list would move
+  // the clicked heading from under the pointer and put a model's row there.
+  const [heldSize, setHeldSize] = useState<{ width: number; height: number } | null>(null);
   const locked = disabled || busy;
   const listed = showAll ? allOptions : options;
   // Options arrive in pi's /model order (orderSelectorModels()); never re-sort
@@ -134,11 +155,38 @@ export function ModelSelector({
   const isListed = (list: ModelSelectorOption[] | null | undefined, ref: { provider: string; modelId: string }) => (
     list?.find((option) => option.modelId === ref.modelId && option.provider === ref.provider)
   );
+  const moveHighlight = (key: string | null) => {
+    revealHighlight.current = true;
+    setHighlightKey(key);
+  };
   const switchScope = () => {
     if (!showAll) onShowAll?.();
+    setHeldSize(null);
     setShowAll(!showAll);
+    moveHighlight(null);
   };
   const modelsByProvider = groupModelOptions(filteredOptions);
+  // The filter looks inside folded providers too, and a lone provider has no heading to unfold it with.
+  const foldable = modelsByProvider.length > 1 && !filter.trim();
+  const isFolded = (provider: string) => foldable && folded.has(provider);
+  const toggleProvider = (provider: string) => {
+    const list = listRef.current;
+    if (list) setHeldSize({ width: list.offsetWidth, height: list.scrollTop + list.clientHeight });
+    const next = new Set(folded);
+    if (!next.delete(provider)) next.add(provider);
+    setFolded(next);
+    saveProviderFolded("selector", provider, next.has(provider));
+  };
+  // The rows on screen, in order: what the arrows move over.
+  const visibleRows: string[] = [
+    ...(onClear && !filter.trim() ? [CLEAR_ROW] : []),
+    ...modelsByProvider.flatMap((group) => (isFolded(group.provider) ? [] : group.options.map(optionKey))),
+  ];
+  const rowIndex = new Map(visibleRows.map((key, index) => [key, index]));
+  const highlightIndex = visibleRows.length === 0 ? -1 : (highlightKey === null ? 0 : rowIndex.get(highlightKey) ?? 0);
+  const highlighted = highlightIndex < 0 ? null : visibleRows[highlightIndex];
+  const rowId = (key: string) => `${listId}-${rowIndex.get(key)}`;
+  const activeRowId = highlighted === null ? undefined : rowId(highlighted);
 
   const currentName = selectedLabel ?? (value
     ? (isListed(options, value) ?? isListed(allOptions, value))?.name ?? value.modelId
@@ -182,6 +230,25 @@ export function ModelSelector({
       viewport?.removeEventListener("scroll", remeasure);
     };
   }, [open]);
+
+  // Keep the keyboard's row in view by scrolling the list alone: scrollIntoView can scroll the page too.
+  // The filter and the scope are dependencies of their own: after one of them changes the first match can
+  // be the same row as before, scrolled out of sight since, and Enter would pick a row nobody sees.
+  useLayoutEffect(() => {
+    if (!open || !revealHighlight.current) return;
+    const list = listRef.current;
+    const row = activeRowId ? document.getElementById(activeRowId) : null;
+    if (!list || !row) return;
+    revealHighlight.current = false;
+    if (highlightIndex === 0) {
+      list.scrollTop = 0;
+      return;
+    }
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    if (rowRect.top < listRect.top) list.scrollTop -= listRect.top - rowRect.top;
+    else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom;
+  }, [open, activeRowId, highlighted, highlightIndex, filter, showAll]);
 
   useEffect(() => {
     if (!locked) return;
@@ -231,6 +298,48 @@ export function ModelSelector({
     value, isAutoSelection, setOpen, setFilter, onChange, onReselect,
   });
 
+  const clear = () => {
+    setOpen(false);
+    setFilter("");
+    onClear?.();
+  };
+
+  // A row the pointer moves over takes the highlight; a row that scrolls under a still
+  // pointer (browsers send a mousemove then too) does not.
+  const pointerHighlight = (key: string) => (event: ReactMouseEvent) => {
+    const last = pointerAt.current;
+    pointerAt.current = { x: event.clientX, y: event.clientY };
+    if (!last || (last.x === event.clientX && last.y === event.clientY) || key === highlighted) return;
+    revealHighlight.current = false;
+    setHighlightKey(key);
+  };
+
+  // The filter (or, with no filter, the trigger) keeps the focus, as in pi's /model.
+  const handleListKey = (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setFilter("");
+      setOpen(false);
+      return;
+    }
+    if (event.target !== filterRef.current && event.target !== triggerRef.current) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (visibleRows.length > 0) moveHighlight(visibleRows[cycleListIndex(highlightIndex, visibleRows.length, event.key === "ArrowDown" ? 1 : -1)]);
+      return;
+    }
+    if (event.key !== "Enter" || highlighted === null) return;
+    event.preventDefault();
+    if (highlighted === CLEAR_ROW) clear();
+    else {
+      const option = filteredOptions.find((candidate) => optionKey(candidate) === highlighted);
+      if (option) choose(option);
+    }
+  };
+
   const saveDefault = (option: ModelSelectorOption) => {
     setOpen(false);
     setFilter("");
@@ -243,18 +352,16 @@ export function ModelSelector({
       className={`model-selector is-${variant}${locked ? " is-disabled" : ""}`}
       style={{ position: "relative", width: variant === "field" || isMobile ? "100%" : undefined, minWidth: 0, flex: variant === "toolbar" && isMobile ? "1 1 auto" : undefined }}
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || !open) return;
-        event.preventDefault();
-        event.stopPropagation();
-        setFilter("");
-        setOpen(false);
+        if (open) handleListKey(event);
       }}
     >
       <button
+        ref={triggerRef}
         type="button"
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
         aria-busy={busy || undefined}
         disabled={locked}
         title={busy ? t("chat.switchingModel") : locked ? currentName : options.length > 0 || onClear ? t("chat.changeModel") : t("chat.noAvailableModels")}
@@ -262,6 +369,17 @@ export function ModelSelector({
         onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
           setAnchorRect({ top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left, width: rect.width });
+          if (!open) {
+            // The current model shows, whatever is folded.
+            const next = loadFoldedProviders("selector");
+            if (value) next.delete(value.provider);
+            setFolded(next);
+            setHeldSize(null);
+            moveHighlight(value ? optionKey(value) : onClear ? CLEAR_ROW : null);
+            pointerAt.current = null;
+            // Safari and Firefox on macOS leave a clicked button without the focus the keys need.
+            if (!showFilter && !isMobile) event.currentTarget.focus({ preventScroll: true });
+          }
           setOpen((current) => {
             if (current) setFilter("");
             else setShowAll(false);
@@ -284,7 +402,7 @@ export function ModelSelector({
         }}
       >
         {busy ? (
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" style={{ animation: "spin 0.8s linear infinite", flexShrink: 0 }} aria-hidden="true">
+          <svg className="animate-spin motion-reduce:animate-none" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" style={{ flexShrink: 0 }} aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
           </svg>
         ) : (
@@ -307,9 +425,12 @@ export function ModelSelector({
 
       {open && anchorRect && (() => {
         // Fixed coordinates belong to the layout viewport, which a phone
-        // keyboard does not shrink: measure from the visible part's top and
-        // hang an upward panel from `top` rather than from `bottom`.
+        // keyboard does not shrink and a pinch zoom can pan past: measure from
+        // the visible part's edges and hang an upward panel from `top` rather
+        // than from `bottom`. A phone panel spans the visible width, so a
+        // zoomed (or auto-zoomed) page keeps its filter and rows on screen.
         const viewportTop = window.visualViewport?.offsetTop ?? 0;
+        const viewportLeft = window.visualViewport?.offsetLeft ?? 0;
         const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
         const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
         // A trigger the keyboard covers (a Settings field) still gets a
@@ -323,15 +444,13 @@ export function ModelSelector({
           ? { top: aboveEnd, transform: "translateY(-100%)" }
           : { top: anchorRect.bottom + 6 };
         const horizontalPosition: CSSProperties = isMobile
-          ? { left: 8, right: 8, maxWidth: "calc(100vw - 16px)" }
-          : { left: anchorRect.left, width: "max-content", minWidth: anchorRect.width, maxWidth: Math.max(anchorRect.width, viewportWidth - anchorRect.left - 8) };
+          ? { left: viewportLeft + 8, width: Math.max(0, viewportWidth - 16) }
+          : { left: anchorRect.left, width: "max-content", minWidth: Math.max(anchorRect.width, heldSize?.width ?? 0), maxWidth: Math.max(anchorRect.width, viewportWidth - anchorRect.left - 8) };
 
         return (
           <div
             ref={panelRef}
-            role="listbox"
-            className={openAbove ? "motion-open-up" : "motion-open-down"}
-            aria-label={ariaLabel}
+            className={`model-selector-panel ${openAbove ? "motion-open-up" : "motion-open-down"}`}
             style={{
               position: "fixed",
               ...verticalPosition,
@@ -375,8 +494,17 @@ export function ModelSelector({
             {showFilter && (
               <div style={{ flexShrink: 0, padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>
                 <input
+                  ref={filterRef}
                   value={filter}
-                  onChange={(event) => setFilter(event.target.value)}
+                  onChange={(event) => {
+                    setFilter(event.target.value);
+                    moveHighlight(null);
+                  }}
+                  role="combobox"
+                  aria-expanded
+                  aria-controls={listId}
+                  aria-autocomplete="list"
+                  aria-activedescendant={activeRowId}
                   onKeyDown={(event) => {
                     if (!onShowAll || event.key !== "Tab") return;
                     event.preventDefault();
@@ -406,50 +534,67 @@ export function ModelSelector({
                 />
               </div>
             )}
-            <div style={{ minHeight: 0, overflowY: "auto" }}>
-              {onClear && !filter.trim() && (
-                <SelectorRow active={!value} gutter={Boolean(onSetDefault)} onSelect={() => {
-                  setOpen(false);
-                  setFilter("");
-                  onClear();
-                }}>
-                  <OptionLabel label={emptyLabel ?? t("i18n.default")} />
-                </SelectorRow>
-              )}
-              {modelsByProvider.length === 0 ? (
-                <div style={{ padding: "8px 12px", color: "var(--text-dim)", fontSize: 12, whiteSpace: "nowrap" }}>
-                  {!listed ? t("agents.modelsLoading") : filter.trim() ? t("chat.noMatchingModels") : t("chat.noAvailableModels")}
-                </div>
-              ) : modelsByProvider.map((group, index) => (
-                <div key={group.provider}>
-                  {modelsByProvider.length > 1 && (
-                    <div
-                      title={group.providerName === group.provider ? undefined : group.provider}
-                      style={{ padding: "6px 12px 4px", borderTop: index > 0 || onClear ? "1px solid var(--border)" : "none", color: "var(--text-dim)", fontSize: 10, fontWeight: 600, letterSpacing: 0, textTransform: group.providerName === group.provider ? "uppercase" : "none" }}
-                    >
-                      {group.providerName}
-                    </div>
-                  )}
-                  {group.options.map((option) => {
-                    return (
-                      <SelectorRow
-                        key={`${option.provider}:${option.modelId}`}
-                        active={option.modelId === value?.modelId && option.provider === value?.provider}
-                        onSelect={() => choose(option)}
-                        // The default is saved only from the scope: PUT /api/models/default refuses others.
-                        star={onSetDefault && (!showAll || isListed(options, option)) ? {
-                          isDefault: option.modelId === defaultValue?.modelId && option.provider === defaultValue?.provider,
-                          saveLabel: t("chat.saveDefaultModel"),
-                          defaultLabel: t("chat.defaultModel"),
-                          onSave: () => saveDefault(option),
-                        } : undefined}
+            <div ref={listRef} id={listId} role="listbox" aria-label={ariaLabel} style={{ minHeight: 0, overflowY: "auto" }}>
+              <div style={{ minHeight: foldable ? heldSize?.height : undefined }}>
+                {onClear && !filter.trim() && (
+                  <SelectorRow
+                    active={!value}
+                    gutter={Boolean(onSetDefault)}
+                    id={rowId(CLEAR_ROW)}
+                    highlighted={highlighted === CLEAR_ROW}
+                    onPointerHighlight={pointerHighlight(CLEAR_ROW)}
+                    onSelect={clear}
+                  >
+                    <OptionLabel label={emptyLabel ?? t("i18n.default")} />
+                  </SelectorRow>
+                )}
+                {modelsByProvider.length === 0 ? (
+                  <div style={{ padding: "8px 12px", color: "var(--text-dim)", fontSize: 12, whiteSpace: "nowrap" }}>
+                    {!listed ? t("agents.modelsLoading") : filter.trim() ? t("chat.noMatchingModels") : t("chat.noAvailableModels")}
+                  </div>
+                ) : modelsByProvider.map((group, index) => (
+                  <div key={group.provider}>
+                    {modelsByProvider.length > 1 && (
+                      <button
+                        type="button"
+                        className="model-selector-provider"
+                        aria-expanded={!isFolded(group.provider)}
+                        disabled={!foldable}
+                        title={group.providerName === group.provider ? undefined : group.provider}
+                        onClick={() => toggleProvider(group.provider)}
+                        style={{ borderTop: index > 0 || onClear ? "1px solid var(--border)" : "none" }}
                       >
-                        <OptionLabel label={option.name} />
-                      </SelectorRow>
-                    );
-                  })}
-                </div>
-              ))}
+                        {/* In the column of the rows' check mark. */}
+                        <ChevronIcon size={10} strokeWidth={3} className={`session-tree-chevron${isFolded(group.provider) ? "" : " is-open"}`} />
+                        <span className="model-selector-provider-name">{group.providerName}</span>
+                        {isFolded(group.provider) && <span className="model-selector-provider-count">{group.options.length}</span>}
+                      </button>
+                    )}
+                    {!isFolded(group.provider) && group.options.map((option) => {
+                      const key = optionKey(option);
+                      return (
+                        <SelectorRow
+                          key={key}
+                          id={rowId(key)}
+                          highlighted={highlighted === key}
+                          onPointerHighlight={pointerHighlight(key)}
+                          active={option.modelId === value?.modelId && option.provider === value?.provider}
+                          onSelect={() => choose(option)}
+                          // The default is saved only from the scope: PUT /api/models/default refuses others.
+                          star={onSetDefault && (!showAll || isListed(options, option)) ? {
+                            isDefault: option.modelId === defaultValue?.modelId && option.provider === defaultValue?.provider,
+                            saveLabel: t("chat.saveDefaultModel"),
+                            defaultLabel: t("chat.defaultModel"),
+                            onSave: () => saveDefault(option),
+                          } : undefined}
+                        >
+                          <OptionLabel label={option.name} detail={option.label} />
+                        </SelectorRow>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         );
@@ -458,6 +603,11 @@ export function ModelSelector({
   );
 }
 
-function OptionLabel({ label }: { label: string }) {
-  return <span title={label} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>;
+function OptionLabel({ label, detail }: { label: string; detail?: string }) {
+  return (
+    <span title={detail ? `${label} \u00b7 ${detail}` : label} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+      {label}
+      {detail && <span style={{ color: "var(--text-dim)", fontWeight: 400 }}>{` \u00b7 ${detail}`}</span>}
+    </span>
+  );
 }
