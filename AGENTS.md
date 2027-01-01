@@ -70,11 +70,11 @@ The published pi-web ships no lockfile, so its dependencies resolve afresh on in
 ## Project conventions
 
 - **Before delivering a change or opening a pull request**: `npm test`, `node_modules/.bin/tsc --noEmit` and `npm run lint` (the three CI also runs). Run the browser regressions too when a change can affect interaction: `npm run test:e2e` (needs Chromium; its dev-lock check applies only in the default `dev` mode) and `npm run test:terminal` (needs Chromium and always refuses a checkout with an active dev server) — see [e2e/README.md](e2e/README.md).
-- **A test sits next to the code it covers**, same folder, `.mjs` (`lib/x.ts` → `lib/x.test.mjs`). The `test` script globs `app/**`, `components/**`, `hooks/**`, `lib/**` and `public/**`; tests in a new top-level folder need that pattern added.
+- **A test sits next to the code it covers**, same folder, `.mjs` (`lib/patch.ts` → `lib/patch.test.mjs`). The `test` script globs `app/**`, `components/**`, `hooks/**`, `lib/**` and `public/**`; tests in a new top-level folder need that pattern added.
 - **Every new or changed piece of user-visible UI text** goes into all three locale packages (`lib/i18n/messages/en.ts`, `zh-CN.ts`, `zh-TW.ts`); how keys, namespaces and interpolation work is in [docs/i18n.md](docs/i18n.md).
 - **Avoid new runtime dependencies; if one is unavoidable, say why** — see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **New or changed UI styling uses the theme tokens in `app/globals.css`; no new colors.** The rest of the UI rules are in [CONTRIBUTING.md](CONTRIBUTING.md#ui-rules).
-- **A cross-module contract or a hard-to-reverse choice gets a numbered ADR** in `docs/adr/`; per-area traps go in `docs/agents/<area>.md` and the note links the ADR number.
+- **A cross-module contract or a hard-to-reverse choice gets a numbered ADR** in `docs/adr/`; per-area traps go in the matching note under `docs/agents/` and the note links the ADR number.
 - **This checkout is a fork**: `origin` is the personal fork, `upstream` is `agegr/pi-web`. Push to `origin` when a fork branch is cleared for publishing; divergence from upstream is tracked in [docs/fork-status.zh-CN.md](docs/fork-status.zh-CN.md).
 
 ---
@@ -99,15 +99,32 @@ The published pi-web ships no lockfile, so its dependencies resolve afresh on in
 Held by checks rather than prose: old Safari (`app/build-targets.test.mjs`, the lookbehind rule in `eslint.config.mjs`), pinned pi packages (`lib/pi-packages.test.mjs`), status colors (`app/status-color-contrast.test.mjs`), the site's download links (`site/site.test.mjs`), and the source paths these notes name (`lib/agent-docs.test.mjs`).
 
 ---
-
 ## Topic Notes
 
 Design decisions and traps live in `docs/agents/`, one note per area; the reasons behind the larger ones in `docs/adr/`. Before changing a file, search the notes for its name without folder or extension (for a route, its area, such as `api/files`) and read the sections that name it:
 
 ```bash
 grep -n "session-reader" docs/agents/*.md | cut -c1-200
-grep -n "session-reader" docs/agents/*.md | cut -c1-200
 ```
+
+No section does not mean no rule. When only a note's `Files:` line names the file, read that note's headings; with no hit at all (some lists use globs, and some files are in none), pick the note by topic below and read its headings. Read a whole note when you rework its area. Add new notes to the area's file, not here.
+
+- [sessions.md](docs/agents/sessions.md): AgentSession lifecycle, `!` commands, fork and branching, session file reads and rewrites, SSE reconnect and running state, history caches, the browser's one connection for event streams, the Debug panel.
+- [chat-transcript.md](docs/agents/chat-transcript.md): the chat transcript's rendering (messages, tool cards and their SSE events, Markdown, code, math, diagrams, notices, streaming, turn grouping, row performance) and the composer's focus and auto-grow.
+- [session-sidebar.md](docs/agents/session-sidebar.md): the session sidebar (project groups, pins, archive, rows, toolbar and layouts), session search, the new-session bar, `#` session mentions, a session or folder that is gone.
+- [tools.md](docs/agents/tools.md): tool presets and Chat only, exact system prompts, tool exposure, the codemode / tool-search / mcp built-ins, the read-only MCP policy, the Code mode and PowerShell switches.
+- [mcp-runtime.md](docs/agents/mcp-runtime.md): the per-session MCP host and `/mcp` in the composer.
+- [mcp-settings.md](docs/agents/mcp-settings.md): Settings › MCP: reads that run nothing, masking, row states and notices, the Code mode choice, trust, every `mcp.json` write and undo.
+- [mcp-test-sign-in.md](docs/agents/mcp-test-sign-in.md): Settings › MCP Test and OAuth sign-in / sign-out.
+- [mcp-add.md](docs/agents/mcp-add.md): Settings › MCP add pane and the paste importer.
+- [models.md](docs/agents/models.md): default model and reasoning level, the first-run providers and the default after a sign-in, provider catalogs and credentials, `enabledModels`, the models.json editor.
+- [files-and-access.md](docs/agents/files-and-access.md): the `/api/files` allow-list (the security boundary), worktrees and project grouping, the file tree, new folder / rename / move / delete, in-place text editing (ADR 0009), uploads and chat drops, file previews, web password throttling.
+- [settings-ui.md](docs/agents/settings-ui.md): General settings, the Plugins and Skills routes, sidebar group switches, the shared `SettingsUi` blocks. Also before adding a settings section or add pane.
+- [side-sessions.md](docs/agents/side-sessions.md): side chats (ADR 0007): the fork copy, the tool allow-list, the hidden boundary message, the shared tab, usage.
+- [subagents.md](docs/agents/subagents.md): the built-in subagent setting, profiles, run status, completion notifications, the subagent tab, the Agents strip.
+- [web-plugins.md](docs/agents/web-plugins.md): web cards for extension tools and commands (ADR 0008): registration and claims on the session's event bus, the card's root and module, the sandboxed frame, the fallback, a command card's placement and its right-panel tab.
+- [client-platform.md](docs/agents/client-platform.md): global shortcuts, the top bar's panels, motion, the mobile keyboard, viewport and swipe, the sidebar's open state, the terminal, sound and notifications, parts loaded when first opened, the launcher.
+
 ---
 
 ## Old Safari (iOS 16.2)
